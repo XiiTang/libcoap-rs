@@ -695,3 +695,18 @@ The Boundless regression `independent_dtls_psk_and_wrong_key_rejected` in
 `src/protocols/coap/tests.rs` opens against a standalone TinyDTLS peer. For the
 wrong key it asserts `connect_failed`, reason `timed_out`, and the attempted
 peer address. It passed in `rt-batch-j-coap-and-help-94869-1795220591`.
+
+### Control backlog and reverse OSCORE replies
+
+The native gitlink checks the supplied session's control delay list before
+insertion. Its capacity event uses the existing supplied event callback.
+The native synchronous OSCORE reply receives the authenticated inbound
+association from dispatch, and separately held outbound tokens keep the
+same binding behavior.
+
+The supplied-I/O tests
+`supplied_control_backlog_drains_at_its_limit_and_refuses_the_next_pdu` and
+`supplied_oscore_inbound_reply_keeps_no_token_and_preserves_the_outbound_exchange`
+passed on Windows x64. A macOS run of the broader supplied-I/O suite found
+the same existing stale Observe assertion failure at the original pin
+`da9c10112a6c660bf0c8dcf77b6be8ffd2f3c08e` and the candidate.

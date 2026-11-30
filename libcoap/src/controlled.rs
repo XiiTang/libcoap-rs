@@ -3092,6 +3092,203 @@ mod controlled_io_tests {
             }
         }
     }
+    #[test]
+    fn supplied_control_backlog_drains_at_its_limit_and_refuses_the_next_pdu() {
+        #[derive(Default)]
+        struct Stream {
+            wire: Wire,
+            blocked: bool,
+        }
+        struct Held(Rc<std::cell::RefCell<Stream>>);
+        impl Callbacks for Held {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
+                let bytes = self.0.borrow_mut().wire.inbox.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
+                buffer[..bytes.len()].copy_from_slice(&bytes);
+                Ok((bytes.len(), None))
+            }
+
+            fn write(&mut self, bytes: &[u8], _: Option<SocketAddr>) -> io::Result<usize> {
+                let mut stream = self.0.borrow_mut();
+                if stream.blocked {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                stream.wire.written.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+
+            fn event(&mut self, event: Event) -> bool {
+                self.0.borrow_mut().wire.events.push(event);
+                true
+            }
+        }
+
+        for extra in [0, 1] {
+            let stream = Rc::new(std::cell::RefCell::new(Stream::default()));
+            let mut client = Client::message_layer(
+                "127.0.0.1:5683".parse().unwrap(),
+                true,
+                Security::None,
+                None,
+                Limits {
+                    maximum_pdu: 1024,
+                    maximum_body: 4096,
+                    maximum_options: 128,
+                    maximum_retransmit: 2,
+                    ack_timeout_ms: 1000,
+                },
+                Box::new(Held(stream.clone())),
+            ).unwrap();
+            stream.borrow_mut().wire.inbox.push_back(vec![0, 0xe1]);
+            client.poll().unwrap();
+            assert!(client.ready());
+
+            let mut held = stream.borrow_mut();
+            held.wire.written.clear();
+            held.blocked = true;
+            drop(held);
+            let limit = COAP_RUNTIME_PENDING_CONTROL_PDUS as usize;
+            for _ in 0..limit {
+                stream.borrow_mut().wire.inbox.push_back(vec![0, 0xe2]);
+                client.poll().unwrap();
+            }
+            // The application's independently admitted entry can still queue.
+            client.prepare_message(
+                Message {
+                    peer: client.peer(),
+                    token: &[0x71; 8],
+                    code: 1,
+                    confirmable: true,
+                    options: &[],
+                    payload: &[],
+                },
+                RequestSize::Transmit,
+                TagInsertion::Initial,
+            ).unwrap().send().unwrap();
+            for _ in 0..extra {
+                stream.borrow_mut().wire.inbox.push_back(vec![0, 0xe2]);
+                client.poll().unwrap();
+            }
+            let mut held = stream.borrow_mut();
+            let refusals = held.wire.events.iter().filter(|event| {
+                matches!(event, Event::Session { code }
+                    if coap_event_t::try_from(*code) == Ok(coap_event_t_COAP_EVENT_RUNTIME_CONTROL_QUEUE_FULL))
+            }).count();
+            assert_eq!(refusals, extra);
+            held.blocked = false;
+            drop(held);
+            client.resume_output().unwrap();
+            let held = stream.borrow();
+            assert_eq!(held.wire.written.len(), limit + 1);
+            assert_eq!(held.wire.written[..limit].iter().filter(|bytes| bytes[1] == 0xe3).count(), limit);
+            assert_eq!(held.wire.written[limit][1], 1);
+        }
+    }
+    #[test]
+    #[cfg(feature = "native-test-adapter")]
+    fn supplied_oscore_inbound_reply_keeps_no_token_and_preserves_the_outbound_exchange() {
+        struct Protected(Scripted);
+        impl Callbacks for Protected {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
+                self.0.read(buffer)
+            }
+
+            fn write(&mut self, bytes: &[u8], peer: Option<SocketAddr>) -> io::Result<usize> {
+                self.0.write(bytes, peer)
+            }
+
+            fn event(&mut self, event: Event) -> bool {
+                self.0.event(event)
+            }
+
+            fn admit_response(&mut self, _: &Event, protected: bool) -> ResponseAdmission {
+                if protected { ResponseAdmission::Accept } else { ResponseAdmission::Ignore }
+            }
+
+            fn reserve_sender(&mut self, _: u64) -> bool {
+                true
+            }
+
+            fn save_replay(&mut self, _: &[u8], _: u64, _: u64, _: u8) -> bool {
+                true
+            }
+        }
+        type WireState = Rc<std::cell::RefCell<Wire>>;
+
+        fn endpoint(sender: u8, recipient: u8) -> (WireState, Client) {
+            let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
+            let configuration = format!(
+                "master_secret,hex,\"0102030405060708090a0b0c0d0e0f10\"\nsender_id,hex,\"{sender:02x}\"\nrecipient_id,hex,\"{recipient:02x}\"\nrfc8613_b_1_2,bool,false\nrfc8613_b_2,bool,false\n"
+            );
+            let client = Client::message_layer(
+                "127.0.0.1:5683".parse().unwrap(), false, Security::None,
+                Some(Oscore { configuration: configuration.into_bytes().into(), sender_next: 0, replay: vec![] }),
+                Limits {
+                    maximum_pdu: 1024, maximum_body: 4096, maximum_options: 128,
+                    maximum_retransmit: 2, ack_timeout_ms: 1000,
+                },
+                Box::new(Protected(Scripted(wire.clone()))),
+            ).unwrap();
+            (wire, client)
+        }
+
+        fn associations(client: &Client) -> usize {
+            unsafe extern "C" {
+                fn coap_session_test_oscore_associations(session: *mut coap_session_t) -> usize;
+            }
+            unsafe { coap_session_test_oscore_associations(client.session) }
+        }
+
+        fn request(wire: &WireState, client: &mut Client, token: &[u8; 8], suppressed: bool) -> Vec<u8> {
+            let mut options = vec![(11, b"absent".to_vec())];
+            if suppressed {
+                options.push((258, vec![2]));
+            }
+            client.prepare_message(
+                Message { peer: client.peer(), token, code: 4, confirmable: false,
+                    options: &options, payload: &[] },
+                RequestSize::Transmit, TagInsertion::Template,
+            ).unwrap().send().unwrap();
+            wire.borrow_mut().written.pop().unwrap()
+        }
+
+        let (local_io, mut local) = endpoint(1, 2);
+        let (peer_io, mut peer) = endpoint(2, 1);
+        let token = [0x71; 8];
+        let outbound = request(&local_io, &mut local, &token, false);
+        assert_eq!(associations(&local), 1);
+
+        let reverse = request(&peer_io, &mut peer, &token, false);
+        local_io.borrow_mut().inbox.push_back(reverse);
+        local.poll().unwrap();
+        assert_eq!(associations(&local), 1);
+        let answer = local_io.borrow_mut().written.pop().expect("protected native DELETE answer");
+        peer_io.borrow_mut().inbox.push_back(answer);
+        peer.poll().unwrap();
+        assert!(peer_io.borrow().events.iter().any(|event| matches!(event,
+            Event::Response { code: 66, token: returned, .. } if returned == &token)));
+
+        let suppressed = request(&peer_io, &mut peer, &[0x72; 8], true);
+        local_io.borrow_mut().inbox.push_back(suppressed);
+        local.poll().unwrap();
+        assert!(local_io.borrow().written.is_empty());
+        assert_eq!(associations(&local), 1);
+
+        let mut corrupt = request(&peer_io, &mut peer, &[0x73; 8], false);
+        *corrupt.last_mut().unwrap() ^= 1;
+        local_io.borrow_mut().inbox.push_back(corrupt);
+        local.poll().unwrap();
+        assert_eq!(associations(&local), 1);
+
+        peer_io.borrow_mut().inbox.push_back(outbound);
+        peer.poll().unwrap();
+        let answer = peer_io.borrow_mut().written.pop().unwrap();
+        local_io.borrow_mut().inbox.push_back(answer);
+        local.poll().unwrap();
+        assert!(local_io.borrow().events.iter().any(|event| matches!(event,
+            Event::Response { code: 66, token: returned, .. } if returned == &token)));
+        local.forget(&[&token]).unwrap();
+        assert_eq!(associations(&local), 0);
+    }
     /// RFC 7252 options of `packet` and its payload, decoded independently.
     fn decoded(packet: &[u8]) -> (Vec<(u16, Vec<u8>)>, Vec<u8>) {
         fn extended(nibble: u8, rest: &mut &[u8]) -> u16 {
