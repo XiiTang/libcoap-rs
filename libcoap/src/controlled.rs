@@ -811,13 +811,6 @@ impl Client {
         unsafe { read_capacity(self.session) }
     }
 
-    /// Spend the upload-tag counter once on the option skeleton that precedes
-    /// Block1 sizing. The caller retains the result in its upload template.
-    pub fn upload_tag(&mut self, message: Message<'_>) -> Result<Option<Vec<u8>>, RequestError> {
-        let pdu = self.prepare_message(message, RequestSize::Transmit, TagInsertion::Upload)?;
-        Ok(pdu.request_tag().map(<[u8]>::to_vec))
-    }
-
     /// Prepare a single PDU to a known responder. The multicast envelope uses
     /// an exact-sized PDU, just like the whole-datagram path.
     pub fn prepare_message(
@@ -826,16 +819,7 @@ impl Client {
         size: RequestSize,
         tag: TagInsertion,
     ) -> Result<PreparedMessage<'_>, RequestError> {
-        let capacity = self.capacity().ok_or("message layer not ready")?;
-        unsafe {
-            let pdu = build_message(self.session, message, capacity, self.maximum_body, size, tag, false)?;
-            Ok(PreparedMessage {
-                pdu,
-                peer: message.peer,
-                session: self.session,
-                _owner: PhantomData,
-            })
-        }
+        self.prepare_initial(|trial| trial(message, size, tag, None))
     }
 
     /// Choose one initial supplied PDU. Each trial sees the same native
@@ -1286,11 +1270,6 @@ unsafe fn build_measured(
                 return Err("Echo option rejected".into());
             }
         }
-        if !message.payload.is_empty() &&
-            coap_add_data(pdu, message.payload.len(), message.payload.as_ptr()) != 1
-        {
-            return Err("body rejected".into());
-        }
         match size {
             RequestSize::Transmit => {
                 let mut maximum = 0;
@@ -1300,19 +1279,27 @@ unsafe fn build_measured(
                     TagInsertion::Initial => 1,
                     TagInsertion::Upload => 2,
                 };
-                match coap_session_runtime_measure(session, pdu, tag, &mut maximum, &mut observed) {
+                match coap_session_runtime_measure(
+                    session, pdu, tag, message.payload.as_ptr(), message.payload.len(),
+                    &mut maximum, &mut observed,
+                ) {
                     1 => Ok(()),
                     0 => Err(RequestError::TooLarge { maximum, observed: Some(observed) }),
                     _ => Err("request layout rejected".into()),
                 }
             },
             RequestSize::Datagram { maximum } | RequestSize::DatagramFollowup { maximum } => {
-                let observed = coap_pdu_runtime_used_size(pdu) + 4;
-                if observed <= maximum {
-                    Ok(())
-                } else {
-                    Err(RequestError::TooLarge { maximum, observed: Some(observed) })
+                let observed = coap_pdu_runtime_used_size(pdu)
+                    + 4 + message.payload.len() + usize::from(!message.payload.is_empty());
+                if observed > maximum {
+                    return Err(RequestError::TooLarge { maximum, observed: Some(observed) });
                 }
+                if !message.payload.is_empty()
+                    && coap_add_data(pdu, message.payload.len(), message.payload.as_ptr()) != 1
+                {
+                    return Err("body rejected".into());
+                }
+                Ok(())
             },
         }
     })();
@@ -1321,108 +1308,6 @@ unsafe fn build_measured(
         return Err(error);
     }
     Ok(pdu)
-}
-
-unsafe fn build_message(
-    session: *mut coap_session_t,
-    message: Message<'_>,
-    capacity: Capacity,
-    maximum_body: usize,
-    size: RequestSize,
-    tag: TagInsertion,
-    insert_echo: bool,
-) -> Result<*mut coap_pdu_t, RequestError> {
-    if message.token.is_empty()
-        || message.token.len() > 8
-        || !(1..=7).contains(&message.code)
-        || message.payload.len() > maximum_body
-        || message.options.windows(2).any(|pair| pair[0].0 > pair[1].0)
-    {
-        return Err("request limits exceeded".into());
-    }
-    unsafe {
-        let fields = build_request_pdu(message.confirmable, message.code, message.token, message.options, 0)?;
-        let used = coap_pdu_runtime_used_size(fields);
-        coap_delete_pdu(fields);
-        let payload_size = message.payload.len() + usize::from(!message.payload.is_empty());
-        let bytes = used + payload_size;
-        let allocation = match size {
-            RequestSize::Transmit if capacity.reliable => {
-                let observed = reliable_frame_bytes(bytes, message.token.len());
-                if observed > capacity.message_maximum {
-                    return Err(RequestError::TooLarge {
-                        maximum: capacity.message_maximum,
-                        observed: Some(observed),
-                    });
-                }
-                // Bound optional insertion too. The usual PDU budget is
-                // conservative near a length-header boundary.
-                capacity.pdu_maximum.max(bytes)
-            },
-            RequestSize::Transmit if bytes <= capacity.pdu_maximum => capacity.pdu_maximum,
-            RequestSize::Transmit => {
-                return Err(RequestError::TooLarge {
-                    maximum: capacity.pdu_maximum,
-                    observed: None,
-                })
-            },
-            RequestSize::Datagram { maximum } if bytes + 4 <= maximum => bytes,
-            RequestSize::DatagramFollowup { maximum } if bytes + 4 <= maximum => maximum - 4,
-            RequestSize::Datagram { maximum } | RequestSize::DatagramFollowup { maximum } => {
-                return Err(RequestError::TooLarge {
-                    maximum,
-                    observed: Some(bytes + 4),
-                })
-            },
-        };
-        let echo = if insert_echo {
-            message
-                .options
-                .iter()
-                .find(|(number, _)| *number == COAP_OPTION_ECHO as u16)
-                .map(|(_, value)| value.as_slice())
-        } else {
-            None
-        };
-        let options;
-        let before_echo = if echo.is_some() {
-            options = message
-                .options
-                .iter()
-                .filter(|(number, _)| *number != COAP_OPTION_ECHO as u16)
-                .cloned()
-                .collect::<Vec<_>>();
-            options.as_slice()
-        } else {
-            message.options
-        };
-        let pdu = build_request_pdu(
-            message.confirmable,
-            message.code,
-            message.token,
-            before_echo,
-            allocation,
-        )?;
-        if matches!(tag, TagInsertion::Upload) {
-            coap_session_runtime_tag(session, pdu, 1);
-        }
-        if !message.payload.is_empty() && coap_add_data(pdu, message.payload.len(), message.payload.as_ptr()) != 1 {
-            coap_delete_pdu(pdu);
-            return Err("body rejected".into());
-        }
-        if matches!(tag, TagInsertion::Initial) {
-            coap_session_runtime_tag(session, pdu, 0);
-        }
-        if echo.is_some_and(|echo| coap_pdu_insert_runtime_echo(pdu, echo.as_ptr(), echo.len()) != 1) {
-            coap_delete_pdu(pdu);
-            return Err("Echo option rejected".into());
-        }
-        if let Err(error) = check_reliable_frame(pdu, capacity) {
-            coap_delete_pdu(pdu);
-            return Err(error);
-        }
-        Ok(pdu)
-    }
 }
 
 /// The reliable header encodes the length after the token.
