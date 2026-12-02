@@ -710,3 +710,16 @@ The supplied-I/O tests
 passed on Windows x64. A macOS run of the broader supplied-I/O suite found
 the same existing stale Observe assertion failure at the original pin
 `da9c10112a6c660bf0c8dcf77b6be8ffd2f3c08e` and the candidate.
+
+### Supplied Observe admission and transmit sizing
+
+Upstream libcoap-rs 0.2.2 leaves Observe, native body continuation and
+transmit sizing to libcoap. The supplied binding projects the admission
+selected by Boundless without rewriting the peer's response code.
+A native sizing trial sends nothing and returns either the prepared PDU
+or the actual maximum and encoded size. Initial transfers, supplied
+continuations and terminal notices share that native sizing interface.
+The legacy libcoap-blocking request path keeps its existing policy.
+Boundless's CoAP transfer pipeline covers protected association lifetime,
+typed Body failures, exact whole-request fit and measured first-block
+fallback.

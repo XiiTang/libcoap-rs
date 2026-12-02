@@ -838,6 +838,35 @@ impl Client {
         }
     }
 
+    /// Choose one initial supplied PDU. Each trial sees the same native
+    /// sequence and optional tag until its selected PDU enters send.
+    pub fn prepare_initial<E>(
+        &mut self,
+        choose: impl FnOnce(
+            &mut dyn FnMut(Message<'_>, RequestSize, TagInsertion, Option<&[u8]>)
+                -> Result<(), RequestError>,
+        ) -> Result<(), E>,
+    ) -> Result<PreparedMessage<'_>, E> {
+        let mut selected = None;
+        choose(&mut |message, size, tag, echo| {
+            assert!(selected.is_none(), "a fitting candidate ends the search");
+            let pdu = unsafe { build_measured(self.session, message, self.maximum_body, size, tag, echo)? };
+            selected = Some(PreparedMessage {
+                pdu,
+                peer: message.peer,
+                session: self.session,
+                _owner: PhantomData,
+            });
+            Ok(())
+        })?;
+        Ok(selected.expect("the caller selected one fitting message"))
+    }
+
+    /// Qualify an already chosen terminal notice under its actual route.
+    pub fn prepare_notice(&mut self, message: Message<'_>) -> Result<PreparedMessage<'_>, RequestError> {
+        self.prepare_initial(|trial| trial(message, RequestSize::Transmit, TagInsertion::Template, None))
+    }
+
     /// Retry the existing delayed queue after withdrawals or a room wake.
     pub fn resume_output(&mut self) -> Result<(), &'static str> {
         self.check()?;
@@ -1233,6 +1262,67 @@ unsafe fn build_request_pdu(
     Ok(pdu)
 }
 
+/// Prepare the final option set, then let native size the actual layout.
+unsafe fn build_measured(
+    session: *mut coap_session_t,
+    message: Message<'_>,
+    maximum_body: usize,
+    size: RequestSize,
+    tag: TagInsertion,
+    echo: Option<&[u8]>,
+) -> Result<*mut coap_pdu_t, RequestError> {
+    if message.token.is_empty()
+        || message.token.len() > 8
+        || !(1..=7).contains(&message.code)
+        || message.payload.len() > maximum_body
+        || message.options.windows(2).any(|pair| pair[0].0 > pair[1].0)
+    {
+        return Err("request limits exceeded".into());
+    }
+    let pdu = build_request_pdu(message.confirmable, message.code, message.token, message.options, 0)?;
+    let result = (|| {
+        if let Some(echo) = echo {
+            if coap_pdu_insert_runtime_echo(pdu, echo.as_ptr(), echo.len()) != 1 {
+                return Err("Echo option rejected".into());
+            }
+        }
+        if !message.payload.is_empty() &&
+            coap_add_data(pdu, message.payload.len(), message.payload.as_ptr()) != 1
+        {
+            return Err("body rejected".into());
+        }
+        match size {
+            RequestSize::Transmit => {
+                let mut maximum = 0;
+                let mut observed = 0;
+                let tag = match tag {
+                    TagInsertion::Template => 0,
+                    TagInsertion::Initial => 1,
+                    TagInsertion::Upload => 2,
+                };
+                match coap_session_runtime_measure(session, pdu, tag, &mut maximum, &mut observed) {
+                    1 => Ok(()),
+                    0 => Err(RequestError::TooLarge { maximum, observed: Some(observed) }),
+                    _ => Err("request layout rejected".into()),
+                }
+            },
+            RequestSize::Datagram { maximum } | RequestSize::DatagramFollowup { maximum } => {
+                let observed = coap_pdu_runtime_used_size(pdu) + 4;
+                if observed <= maximum {
+                    Ok(())
+                } else {
+                    Err(RequestError::TooLarge { maximum, observed: Some(observed) })
+                }
+            },
+        }
+    })();
+    if let Err(error) = result {
+        coap_delete_pdu(pdu);
+        return Err(error);
+    }
+    Ok(pdu)
+}
+
 unsafe fn build_message(
     session: *mut coap_session_t,
     message: Message<'_>,
@@ -1407,15 +1497,7 @@ unsafe extern "C" fn continuation(
             options: &next.options,
             payload: &next.payload,
         };
-        match build_message(
-            session,
-            message,
-            capacity,
-            s.maximum_body,
-            next.size,
-            TagInsertion::Template,
-            true,
-        ) {
+        match build_measured(session, message, s.maximum_body, next.size, TagInsertion::Template, None) {
             Ok(pdu) => {
                 *withdraw = i32::from(next.withdraw_response_token);
                 *ack_first = i32::from(next.acknowledge_first);
