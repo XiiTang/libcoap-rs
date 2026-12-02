@@ -348,14 +348,6 @@ impl PreparedMessage<'_> {
         }
     }
 
-    /// Add one peer-supplied Echo after building the request template.
-    pub fn insert_echo(&mut self, echo: &[u8]) -> Result<(), RequestError> {
-        if unsafe { coap_pdu_insert_runtime_echo(self.pdu, echo.as_ptr(), echo.len()) } != 1 {
-            return Err("Echo option rejected".into());
-        }
-        unsafe { check_reliable_frame(self.pdu, read_capacity(self.session).ok_or("message layer not ready")?) }
-    }
-
     pub fn send(mut self) -> Result<i32, RequestError> {
         unsafe {
             let pdu = self.take_pdu();
@@ -834,6 +826,9 @@ impl Client {
         let mut selected = None;
         choose(&mut |message, size, tag, echo| {
             assert!(selected.is_none(), "a fitting candidate ends the search");
+            if self.capacity().is_none() {
+                return Err("message layer not ready".into());
+            }
             let pdu = unsafe { build_measured(self.session, message, self.maximum_body, size, tag, echo)? };
             selected = Some(PreparedMessage {
                 pdu,
@@ -1319,22 +1314,6 @@ pub fn reliable_frame_bytes(headerless: usize, token_length: usize) -> usize {
         _ => 6,
     };
     headerless + header
-}
-
-unsafe fn check_reliable_frame(pdu: *const coap_pdu_t, capacity: Capacity) -> Result<(), RequestError> {
-    if capacity.reliable {
-        let observed = reliable_frame_bytes(
-            coap_pdu_runtime_used_size(pdu),
-            coap_pdu_get_token(pdu).length,
-        );
-        if observed > capacity.message_maximum {
-            return Err(RequestError::TooLarge {
-                maximum: capacity.message_maximum,
-                observed: Some(observed),
-            });
-        }
-    }
-    Ok(())
 }
 
 unsafe fn send_error(session: *mut coap_session_t, fallback: &'static str) -> RequestError {
