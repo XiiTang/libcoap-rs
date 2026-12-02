@@ -67,7 +67,8 @@ pub enum ResponseAdmission {
     Acknowledge,
     Reset,
     Accept,
-    BadBlockLength,
+    /// Admitted head whose selected role permits an Observe registration.
+    AcceptObserve,
 }
 /// Native application write outcome before bytes enter supplied transport.
 pub enum ApplicationWrite {
@@ -1588,7 +1589,7 @@ unsafe extern "C" fn admit_response(
         coap_runtime_response_admission_t_COAP_RUNTIME_RESPONSE_IGNORE,
         |state| unsafe {
             state.selected_response = None;
-            let Some(mut value) = response_fields(state, session, pdu) else {
+            let Some(value) = response_fields(state, session, pdu) else {
                 state.failed = true;
                 return coap_runtime_response_admission_t_COAP_RUNTIME_RESPONSE_IGNORE;
             };
@@ -1601,13 +1602,9 @@ unsafe extern "C" fn admit_response(
                     state.selected_response = Some((pdu, value));
                     coap_runtime_response_admission_t_COAP_RUNTIME_RESPONSE_ACCEPT
                 },
-                ResponseAdmission::BadBlockLength => {
-                    if let Event::Response { ref mut code, ref mut options, .. } = value {
-                        *code = 130;
-                        options.retain(|(number, _)| *number != COAP_OPTION_OBSERVE as u16);
-                    }
+                ResponseAdmission::AcceptObserve => {
                     state.selected_response = Some((pdu, value));
-                    coap_runtime_response_admission_t_COAP_RUNTIME_RESPONSE_BAD_BLOCK_LENGTH
+                    coap_runtime_response_admission_t_COAP_RUNTIME_RESPONSE_ACCEPT_OBSERVE
                 },
                 ResponseAdmission::Acknowledge => coap_runtime_response_admission_t_COAP_RUNTIME_RESPONSE_ACK,
                 ResponseAdmission::Reset => coap_runtime_response_admission_t_COAP_RUNTIME_RESPONSE_RESET,
