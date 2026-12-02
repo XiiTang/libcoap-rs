@@ -723,3 +723,9 @@ The legacy libcoap-blocking request path keeps its existing policy.
 Boundless's CoAP transfer pipeline covers protected association lifetime,
 typed Body failures, exact whole-request fit and measured first-block
 fallback.
+
+Boundless `5e860b0c6d51` passed all 193 CoAP module tests on Windows x86-64
+with binding `07f775bcee3d` and native libcoap `e2624674e429`. Its macOS
+arm64 protocol tests passed the independent protected Observe, Echo and
+classic upload cases. The peer runner also reported a generated declaration
+update in its separate source check.
