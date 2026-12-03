@@ -2485,10 +2485,12 @@ mod controlled_io_tests {
         client.poll().unwrap();
         let next = wire.borrow().written.last().unwrap().clone();
         assert_eq!(next[1], 1, "block 1 of serial 5 is requested");
+        assert_eq!(next[0] >> 4 & 3, 1, "the continuation is NON");
         wire.borrow_mut()
             .inbox
-            .push_back(answer(&next, &block2(7, None, 1, false), &[b'b'; 16]));
+            .push_back(message(1, 69, 0x503, &token_of(&next), &block2(7, None, 1, false), &[b'b'; 16]));
         client.poll().unwrap();
+        assert_eq!(responses_of(&wire.borrow()).last().unwrap(), &[b'b'; 16]);
         let before = requests(&wire.borrow());
         // Serial 4's first block arrives late; the application finds it stale.
         wire.borrow_mut().decisions.push_back(ResponseDecision::Abandon);
@@ -2497,6 +2499,7 @@ mod controlled_io_tests {
             .push_back(message(1, 69, 0x501, &[1], &block2(6, Some(4), 0, true), &[b'c'; 16]));
         client.poll().unwrap();
         client.poll().unwrap();
+        assert!(wire.borrow().decisions.is_empty(), "the stale head was abandoned");
         assert_eq!(requests(&wire.borrow()), before, "nothing is requested for it");
         wire.borrow_mut()
             .inbox

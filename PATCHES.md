@@ -729,3 +729,20 @@ with binding `07f775bcee3d` and native libcoap `e2624674e429`. Its macOS
 arm64 protocol tests passed the independent protected Observe, Echo and
 classic upload cases. The peer runner also reported a generated declaration
 update in its separate source check.
+
+### Stale Observe continuation fixture
+
+The supplied-I/O stale Observe test answers a NON Block2 continuation with
+a matching token and a separate NON response. A piggybacked ACK has no
+matching confirmable send on this path. Native libcoap discards the ACK, so
+the prior Body is still incomplete when the stale notification arrives.
+Upstream libcoap-rs delegates Observe and Block2 to libcoap. This test covers
+the fork's supplied I/O used by Boundless's CoAP transfer pipeline. It adds
+no production behavior.
+
+`abandoning_a_stale_first_block_of_an_idle_observation_requests_nothing`
+observes completion of the earlier Body, consumption of the stale head's
+`Abandon`, no further request or local BodyIncomplete callback, and delivery
+of the next fresh notification. Boundless `daf0e8d93` with native libcoap
+`e2624674e429` reproduced the old callback assertion on macOS. The tail
+probe failed all five attempts with the ACK and passed all five with NON.
