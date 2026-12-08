@@ -746,3 +746,9 @@ observes completion of the earlier Body, consumption of the stale head's
 of the next fresh notification. Boundless `daf0e8d93` with native libcoap
 `e2624674e429` reproduced the old callback assertion on macOS. The tail
 probe failed all five attempts with the ACK and passed all five with NON.
+
+The native submodule moves to `fa5423d7` for two upstream libcoap fixes it
+carries until its next release: OSCORE option decoding no longer reads the
+value of an empty option, and an option delta above 65535 is refused as
+malformed. The submodule PATCHES.md names their regressions and Boundless
+consumers. This binding is unchanged.
