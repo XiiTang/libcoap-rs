@@ -60,45 +60,20 @@ skips a block in every answer until the native received-range tracking
 overflows. Both fail without the native patch. A supplied write error stops the
 client, so a continuation request that cannot be sent has no case of its own.
 
-### A body the application lets go (Boundless #783, D1)
+### Supplied message-layer continuations (Boundless #783)
 
-An application that let a streamed body go, because it dropped the body's
-first block, released the body, or found a block stale or of a replaced
-representation, has no way to stop libcoap from fetching it: the response
-handler answers only OK (ACK) or FAIL (RST), and for a streamed body
-`coap_handle_response_get_block` sends the next block's request before it
-returns to `handle_response`, which only then runs the handler. Upstream does
-the same; it has no abandonment path, and FAIL sends an RST, which deregisters
-an observation (RFC 7641 §3.6). Californium (`BlockwiseLayer`) and aiocoap (its
-assembly task) stop fetching a body the application let go.
+As in upstream libcoap, an ordinary client can now send the next Block2
+request before the response callback. A failure to send it follows the
+streamed error path above before delivering the current block. The ordinary
+client no longer holds a request for an application decision or releases
+such a request at session shutdown.
 
-So the next block's request of a streamed body is held on the session
-(`runtime_next_block`, `runtime_next_lg_crcv`) and `handle_response` decides it
-after the handler answers, with a third answer, `COAP_RESPONSE_ABANDON`
-(`ResponseDecision::Abandon`):
-
-- OK sends the held request. If it cannot be sent, the body is abandoned as
-  above, with `COAP_NACK_BODY_INCOMPLETE`, after the block was delivered.
-- FAIL drops it and sends the RST as before.
-- ABANDON drops it and ends the body through the same
-  `coap_abandon_streamed_body` without the NACK, since the application asked:
-  the block is acknowledged, an ordinary request's block state is deleted, and
-  an observation or a multicast responder's own child state returns to
-  `initial` for its next notification.
-- Anywhere no request is held (a single block, a last block, a body that is not
-  streamed) ABANDON is OK.
-
-A held request no handler answered is deleted with its session.
-
-`abandoning_an_observation_s_first_block_requests_nothing_and_the_next_notification_arrives`,
-`abandoning_a_later_block_of_a_request_requests_nothing_more_and_drops_its_state`,
-`abandoning_one_responder_s_body_leaves_another_s_going_on`,
-`abandoning_a_stale_first_block_of_an_idle_observation_requests_nothing`,
-`accepting_a_block_requests_the_next_once_after_the_answer` and
-`rejecting_a_block_resets_it_and_requests_nothing_more` answer each block by
-hand. With the native request sent before the handler again, as upstream does,
-all six fail on macOS arm64; with the patch they pass, and `cargo test -p
-libcoap-rs --features runtime-io --locked -- --test-threads=1` passes.
+Boundless uses `Client::message_layer`. Its transfer owner selects and
+cancels continuations. Only Accept asks for the next one. Abandon acknowledges
+a confirmable response without fetching more, and Reject resets a separate
+confirmable response. The supplied message-layer test in Boundless checks
+the response callback, follow-up request and ACK or RST for each decision.
+Stopping the client, transport errors and retransmission are unchanged.
 
 ## OSCORE context presence
 
@@ -730,24 +705,9 @@ arm64 protocol tests passed the independent protected Observe, Echo and
 classic upload cases. The peer runner also reported a generated declaration
 update in its separate source check.
 
-### Stale Observe continuation fixture
+### Native option fixes
 
-The supplied-I/O stale Observe test answers a NON Block2 continuation with
-a matching token and a separate NON response. A piggybacked ACK has no
-matching confirmable send on this path. Native libcoap discards the ACK, so
-the prior Body is still incomplete when the stale notification arrives.
-Upstream libcoap-rs delegates Observe and Block2 to libcoap. This test covers
-the fork's supplied I/O used by Boundless's CoAP transfer pipeline. It adds
-no production behavior.
-
-`abandoning_a_stale_first_block_of_an_idle_observation_requests_nothing`
-observes completion of the earlier Body, consumption of the stale head's
-`Abandon`, no further request or local BodyIncomplete callback, and delivery
-of the next fresh notification. Boundless `daf0e8d93` with native libcoap
-`e2624674e429` reproduced the old callback assertion on macOS. The tail
-probe failed all five attempts with the ACK and passed all five with NON.
-
-The native submodule moves to `fa5423d7` for two upstream libcoap fixes it
+The native submodule retains the two upstream libcoap fixes from `fa5423d7` it
 carries until its next release: OSCORE option decoding no longer reads the
 value of an empty option, and an option delta above 65535 is refused as
 malformed. The submodule PATCHES.md names their regressions and Boundless
