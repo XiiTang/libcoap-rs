@@ -98,6 +98,13 @@ pub trait Callbacks {
     fn admit_message(&mut self, event: &Event, protected: bool, _capacity: Capacity) -> ResponseAdmission {
         self.admit_response(event, protected)
     }
+    fn outer_request(&mut self, _token: &[u8], _code: u8, _options: Vec<(u16, Vec<u8>)>) -> bool {
+        true
+    }
+    fn outer_copied(&mut self) {}
+    fn outer_block(&mut self, _event: Event, _capacity: Capacity, _maximum: usize) -> Option<Outer> {
+        None
+    }
     fn continuation(&mut self, _capacity: Capacity) -> Option<Continuation> {
         None
     }
@@ -309,6 +316,24 @@ pub struct Message<'a> {
     pub confirmable: bool,
     pub options: &'a [(u16, Vec<u8>)],
     pub payload: &'a [u8],
+}
+
+/// A clear outer request or a complete envelope for native decryption.
+pub enum Outer {
+    Fetch {
+        token: [u8; 8],
+        code: u8,
+        confirmable: bool,
+        options: Vec<(u16, Vec<u8>)>,
+    },
+    Complete {
+        token: [u8; 8],
+        code: u8,
+        message_type: u8,
+        mid: i32,
+        options: Vec<(u16, Vec<u8>)>,
+        ciphertext: Vec<u8>,
+    },
 }
 
 /// A single next attempt selected by the application response callback.
@@ -634,6 +659,7 @@ impl Client {
                     return Err("controlled message layer unavailable");
                 }
                 coap_context_set_runtime_admit_response(context, Some(admit_response));
+                coap_context_set_runtime_outer(context, Some(outer));
                 coap_context_set_runtime_application_output(context, Some(preflight), Some(write_application));
                 coap_context_set_runtime_continuation(context, Some(continuation), Some(continuation_result));
             } else {
@@ -1065,6 +1091,7 @@ impl Drop for Client {
             coap_register_event_handler(self.context, None);
             coap_context_set_runtime_received(self.context, None);
             coap_context_set_runtime_admit_response(self.context, None);
+            coap_context_set_runtime_outer(self.context, None);
             if !self.session.is_null() {
                 coap_session_release(self.session);
             }
@@ -1517,7 +1544,7 @@ unsafe fn response_fields(state: &mut State, session: *mut coap_session_t, pdu: 
     Some(Event::Response {
         token: fields.token,
         code: coap_pdu_get_code(pdu) as u8,
-        message_type: coap_pdu_get_type(pdu) as u8,
+        message_type: coap_pdu_runtime_type(pdu) as u8,
         mid: coap_pdu_get_mid(pdu),
         options: fields.options,
         payload: fields.payload,
@@ -1529,6 +1556,79 @@ unsafe fn response_fields(state: &mut State, session: *mut coap_session_t, pdu: 
             .to_socket_addrs()
             .ok()?
             .next()?,
+    })
+}
+
+unsafe extern "C" fn outer(
+    session: *mut coap_session_t,
+    pdu: *const coap_pdu_t,
+    next: *mut *mut coap_pdu_t,
+) -> std::ffi::c_int {
+    guarded(data(session), 0, |s| unsafe {
+        if next.is_null() {
+            let token = coap_pdu_get_token(pdu);
+            if token.length == 0 || token.length > 8 {
+                return 0;
+            }
+            let mut iterator = std::mem::zeroed();
+            coap_option_iterator_init(pdu, &mut iterator, ptr::null());
+            let mut options = Vec::new();
+            loop {
+                let option = coap_option_next(&mut iterator);
+                if option.is_null() {
+                    break;
+                }
+                if iterator.number != 6 && iterator.number != 23 {
+                    let bytes = std::slice::from_raw_parts(coap_opt_value(option), coap_opt_length(option) as usize);
+                    options.push((iterator.number, bytes.to_vec()));
+                }
+            }
+            return i32::from(s.callbacks.outer_request(
+                std::slice::from_raw_parts(token.s, token.length),
+                coap_pdu_get_code(pdu) as u8,
+                options,
+            ));
+        }
+        let Some(capacity) = read_capacity(session) else {
+            return 0;
+        };
+        let Some(event) = response_fields(s, session, pdu) else {
+            s.failed = true;
+            return 0;
+        };
+        match s.callbacks.outer_block(event, capacity, s.maximum_pdu) {
+            None => return 0,
+            Some(Outer::Fetch { token, code, confirmable, options }) => {
+                let Ok(fetch) = build_request_pdu(confirmable, code, &token, &options, 0) else {
+                    s.callbacks.continuation_refused("outer fetch rejected".into());
+                    return 0;
+                };
+                coap_pdu_set_runtime_destination(fetch, coap_session_get_addr_remote(session));
+                *next = fetch;
+            },
+            Some(Outer::Complete { token, code, message_type, mid, options, ciphertext }) => {
+                let complete = (|| {
+                    if message_type > 2 || options.iter().any(|(number, _)| *number == 23) {
+                        return None;
+                    }
+                    let full = build_request_pdu(false, code, &token, &options, 0).ok()?;
+                    coap_pdu_set_mid(full, mid);
+                    coap_pdu_set_type(full, message_type.into());
+                    if coap_add_data(full, ciphertext.len(), ciphertext.as_ptr()) != 1 {
+                        coap_delete_pdu(full);
+                        return None;
+                    }
+                    Some(full)
+                })();
+                drop((options, ciphertext));
+                s.callbacks.outer_copied();
+                let Some(full) = complete else {
+                    return 0;
+                };
+                *next = full;
+            },
+        }
+        1
     })
 }
 
@@ -2909,6 +3009,30 @@ mod controlled_io_tests {
     fn supplied_oscore_inbound_reply_keeps_no_token_and_preserves_the_outbound_exchange() {
         struct Protected(Scripted);
         impl Callbacks for Protected {
+            fn outer_request(&mut self, token: &[u8], code: u8, options: Vec<(u16, Vec<u8>)>) -> bool {
+                assert_eq!(token.len(), 8);
+                assert_eq!(code, 2);
+                assert!(options.iter().any(|(number, _)| *number == 9));
+                true
+            }
+
+            fn outer_block(&mut self, event: Event, _: Capacity, _: usize) -> Option<Outer> {
+                let Event::Response { token, code, message_type, mid, mut options, payload, .. } = event else {
+                    return None;
+                };
+                if payload == [7; 16] {
+                    return Some(Outer::Fetch {
+                        token: [0x74; 8], code: 2, confirmable: false,
+                        options: vec![(9, vec![]), (23, vec![16])],
+                    });
+                }
+                options.retain(|(number, _)| *number != 23);
+                Some(Outer::Complete {
+                    token: token.try_into().unwrap(), code, message_type, mid,
+                    options, ciphertext: payload,
+                })
+            }
+
             fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
                 self.0.read(buffer)
             }
@@ -3002,7 +3126,22 @@ mod controlled_io_tests {
 
         peer_io.borrow_mut().inbox.push_back(outbound);
         peer.poll().unwrap();
-        let answer = peer_io.borrow_mut().written.pop().unwrap();
+        let mut answer = peer_io.borrow_mut().written.pop().unwrap();
+        let (options, body) = decoded(&answer);
+        assert_eq!(options.last().unwrap().0, 9);
+        let marker = answer.len() - body.len() - 1;
+        let mut first = answer[..marker].to_vec();
+        first.extend_from_slice(&[0xd1, 1, 8, 0xff]);
+        first.extend_from_slice(&[7; 16]);
+        local_io.borrow_mut().inbox.push_back(first);
+        local.poll().unwrap();
+        let fetch = local_io.borrow_mut().written.pop().unwrap();
+        assert_eq!(&fetch[4..12], &[0x74; 8]);
+        assert_eq!(decoded(&fetch), (vec![(9, vec![]), (23, vec![16])], vec![]));
+        assert_eq!(associations(&local), 1);
+
+        // A replacement single block still needs actual authentication.
+        answer.splice(marker..marker, [0xd0, 1]);
         local_io.borrow_mut().inbox.push_back(answer);
         local.poll().unwrap();
         assert!(local_io.borrow().events.iter().any(|event| matches!(event,

@@ -711,3 +711,21 @@ carries until its next release: OSCORE option decoding no longer reads the
 value of an empty option, and an option delta above 65535 is refused as
 malformed. The submodule PATCHES.md names their regressions and Boundless
 consumers. This binding is unchanged.
+
+## Outer Block2 on the controlled OSCORE client
+
+Upstream dispatch decrypts an OSCORE response immediately. A fragment
+cannot authenticate alone. Expose the protected request options at final
+encoding and supply outer blocks to the controlled client before decrypt.
+Boundless runtime/transfer/outer.rs retains the charged assembly and
+selects a clear fetch or a complete encrypted envelope. Native code checks
+ACK identity and settles accepted fragments. A fetch uses application
+output and its normal cancellation check without another nonce. Dispatch
+authenticates the replacement once under the original token, preserving
+the first type for the application without settling the ACK twice.
+Ordinary libcoap, transport timeouts and retry policy are unchanged.
+
+The supplied OSCORE exchange regression checks an empty clear fetch, one
+live association and authenticated delivery after a replacement block.
+The consumer exercises split ciphertext, inner block progress, corruption,
+cumulative overflow and cancellation before the fetch write.
