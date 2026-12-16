@@ -318,8 +318,10 @@ pub struct Message<'a> {
     pub payload: &'a [u8],
 }
 
-/// A clear outer request or a complete envelope for native decryption.
+/// Disposition of an outer block before native decryption.
 pub enum Outer {
+    /// Reset a rejected CON without settling the outstanding request.
+    Reset,
     Fetch {
         token: [u8; 8],
         code: u8,
@@ -1564,7 +1566,8 @@ unsafe extern "C" fn outer(
     pdu: *const coap_pdu_t,
     next: *mut *mut coap_pdu_t,
 ) -> std::ffi::c_int {
-    guarded(data(session), 0, |s| unsafe {
+    let mut reset = false;
+    let accepted = guarded(data(session), 0, |s| unsafe {
         if next.is_null() {
             let token = coap_pdu_get_token(pdu);
             if token.length == 0 || token.length > 8 {
@@ -1598,6 +1601,10 @@ unsafe extern "C" fn outer(
         };
         match s.callbacks.outer_block(event, capacity, s.maximum_pdu) {
             None => return 0,
+            Some(Outer::Reset) => {
+                reset = true;
+                return 0;
+            },
             Some(Outer::Fetch { token, code, confirmable, options }) => {
                 let Ok(fetch) = build_request_pdu(confirmable, code, &token, &options, 0) else {
                     s.callbacks.continuation_refused("outer fetch rejected".into());
@@ -1629,7 +1636,12 @@ unsafe extern "C" fn outer(
             },
         }
         1
-    })
+    });
+    // Sending can reenter the write callback. Release the State borrow first.
+    if reset {
+        unsafe { coap_send_rst(session, pdu) };
+    }
+    accepted
 }
 
 unsafe extern "C" fn admit_response(
@@ -3020,6 +3032,9 @@ mod controlled_io_tests {
                 let Event::Response { token, code, message_type, mid, mut options, payload, .. } = event else {
                     return None;
                 };
+                if message_type == 0 && payload == [6; 16] {
+                    return Some(Outer::Reset);
+                }
                 if payload == [7; 16] {
                     return Some(Outer::Fetch {
                         token: [0x74; 8], code: 2, confirmable: false,
@@ -3132,6 +3147,15 @@ mod controlled_io_tests {
         let marker = answer.len() - body.len() - 1;
         let mut first = answer[..marker].to_vec();
         first.extend_from_slice(&[0xd1, 1, 8, 0xff]);
+        let mut rejected = first.clone();
+        rejected[0] = 0x48;
+        rejected[2..4].copy_from_slice(&[0x12, 0x34]);
+        rejected.extend_from_slice(&[6; 16]);
+        local_io.borrow_mut().inbox.push_back(rejected);
+        local.poll().unwrap();
+        assert_eq!(local_io.borrow_mut().written.pop().unwrap(), [0x70, 0, 0x12, 0x34]);
+        assert_eq!(associations(&local), 1);
+
         first.extend_from_slice(&[7; 16]);
         local_io.borrow_mut().inbox.push_back(first);
         local.poll().unwrap();

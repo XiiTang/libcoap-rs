@@ -719,13 +719,17 @@ cannot authenticate alone. Expose the protected request options at final
 encoding and supply outer blocks to the controlled client before decrypt.
 Boundless runtime/transfer/outer.rs retains the charged assembly and
 selects a clear fetch or a complete encrypted envelope. Native code checks
-ACK identity and settles accepted fragments. A fetch uses application
+ACK identity and settles accepted fragments. For a rejected confirmable
+fragment, the binding calls upstream coap_send_rst after releasing the
+callback borrow and returns unaccepted. This preserves the pending request
+and its retries. A fetch uses application
 output and its normal cancellation check without another nonce. Dispatch
 authenticates the replacement once under the original token, preserving
 the first type for the application without settling the ACK twice.
 Ordinary libcoap, transport timeouts and retry policy are unchanged.
 
-The supplied OSCORE exchange regression checks an empty clear fetch, one
+The supplied OSCORE exchange regression checks a matching empty Reset
+before an empty clear fetch, one
 live association and authenticated delivery after a replacement block.
 The consumer exercises split ciphertext, inner block progress, corruption,
 cumulative overflow and cancellation before the fetch write.
