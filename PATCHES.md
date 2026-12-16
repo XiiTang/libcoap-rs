@@ -217,16 +217,15 @@ recipients; removing the last recipient still produces the native
 single configuration/restore check point; it owns the native context/session and
 exposes no alternate controlled-client constructor.
 
-## Native CSM behavior (owner decision, 2026-10-24)
+## Native CSM timer
 
 Remove `55f1dae`'s unexplained five-second CSM override from
 `libcoap/src/controlled.rs:200` at `330e431`. The native implementation creates
 contexts with its own CSM timer (`src/coap_net.c:707-709`), computes the pending
 CSM wait in its event-loop preparation (`src/coap_io.c:1496-1511`) and processes
 peer CSM in `src/coap_net.c:3780-3855`. `controlled::Client::new` now leaves that
-native behavior intact for every supplied-I/O client. Boundless's own
-establishment bound governs how long its connection setup may wait. No new API,
-native patch or replacement timer is introduced.
+timer intact. In controlled message mode its expiry sends Abort and fails
+establishment. The caller can still stop setup earlier.
 
 On macOS arm64,
 `reliable_client_keeps_the_native_csm_timer_and_accepts_peer_csm` fails before
@@ -344,21 +343,21 @@ Regression: `drop_sends_native_close_notify_to_the_dtls_peer` drives a real
 DTLS handshake and client Drop, then waits for the server's DTLS-closed event:
 its peer must receive and decrypt the native close_notify.
 
-## Native CSM fallback (F8)
+## Controlled receive limits and readiness
 
-The libcoap gitlink includes the native `coap_client_delay_first` restoration
-to upstream 851533c3: supplied I/O keeps csm_not_seen fallback when a direct
-pre-ready request reaches the CSM timeout. No differing policy is required.
-The native PATCHES.md names the CUnit request-path regression and its result.
+The native gitlink corrects the controlled CSM timeout that previously
+reported readiness without peer settings. The silent-peer test requires
+Abort and session failure. The inherited blocking helper is unchanged.
 
-On macOS arm64 with consumer Rust 1.97.0, the consumer-feature package suite
-(`--no-default-features --features runtime-io`, single test thread) and strict
-lib/tests Clippy pass, including the peer-observed close_notify regression.
-Workspace/default feature aggregation requests native features deliberately
-disabled by runtime-io and cannot build that combination. Stable workspace fmt
-reports existing unformatted received-Reset code outside this change; the new
-regression is formatted and unrelated formatting is left untouched to keep the
-upstream restoration minimal.
+The capacity snapshot reports local BERT receive support separately from
+the peer's advertised send allowance. The client can accept a BERT reply
+even when the peer accepts only small requests. The consumer exercises
+this with a 32-byte peer limit.
+
+When projecting incoming options, signal the configured count on the first
+excess before stopping. This lets the consumer preserve a limit failure on
+both Release and response input. The configurable count test checks delivery
+at the bound and notification beyond it.
 
 ## Consumer native-I/O admission during normal close (review B F7)
 

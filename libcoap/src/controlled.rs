@@ -90,6 +90,8 @@ pub trait Callbacks {
         ApplicationWrite::Written(self.write(bytes, datagram.then_some(destination)))
     }
     fn event(&mut self, event: Event) -> bool;
+    /// Projection stops at the first option past this configured count.
+    fn option_limit(&mut self, _maximum: usize) {}
     fn admit_response(&mut self, _event: &Event, _protected: bool) -> ResponseAdmission {
         ResponseAdmission::Ignore
     }
@@ -293,6 +295,7 @@ pub struct Capacity {
     pub security_overhead: usize,
     pub reliable: bool,
     pub bert: bool,
+    pub receive_bert: bool,
     pub needs_first_response: bool,
 }
 
@@ -1335,6 +1338,7 @@ unsafe fn read_capacity(session: *mut coap_session_t) -> Option<Capacity> {
         security_overhead: capacity.security_overhead,
         reliable: capacity.reliable != 0,
         bert: capacity.bert != 0,
+        receive_bert: capacity.receive_bert != 0,
         needs_first_response: capacity.needs_first_response != 0,
     })
 }
@@ -1405,7 +1409,7 @@ struct Fields {
     offset: usize,
     total: usize,
 }
-unsafe fn read_fields(s: &State, pdu: *const coap_pdu_t) -> Option<Fields> {
+unsafe fn read_fields(s: &mut State, pdu: *const coap_pdu_t) -> Option<Fields> {
     let token = coap_pdu_get_token(pdu);
     if token.length > 8 {
         return None;
@@ -1421,7 +1425,11 @@ unsafe fn read_fields(s: &State, pdu: *const coap_pdu_t) -> Option<Fields> {
         }
         let length = coap_opt_length(option) as usize;
         bytes = bytes.saturating_add(length);
-        if options.len() >= s.maximum_options || bytes > s.maximum_pdu {
+        if options.len() >= s.maximum_options {
+            s.callbacks.option_limit(s.maximum_options);
+            return None;
+        }
+        if bytes > s.maximum_pdu {
             return None;
         }
         options.push((
@@ -1502,7 +1510,7 @@ unsafe extern "C" fn received(
         }
     });
 }
-unsafe fn response_fields(state: &State, session: *mut coap_session_t, pdu: *const coap_pdu_t) -> Option<Event> {
+unsafe fn response_fields(state: &mut State, session: *mut coap_session_t, pdu: *const coap_pdu_t) -> Option<Event> {
     let fields = read_fields(state, pdu)?;
     let mut block: coap_block_b_t = std::mem::zeroed();
     let more = coap_get_block_b(session, pdu, COAP_OPTION_BLOCK2 as u16, &mut block) != 0 && block.m() != 0;
@@ -1894,9 +1902,14 @@ mod controlled_io_tests {
         inbox: std::collections::VecDeque<Vec<u8>>,
         written: Vec<Vec<u8>>,
         events: Vec<Event>,
+        option_limit: Option<usize>,
     }
     struct Scripted(Rc<std::cell::RefCell<Wire>>);
     impl Callbacks for Scripted {
+        fn option_limit(&mut self, maximum: usize) {
+            self.0.borrow_mut().option_limit = Some(maximum);
+        }
+
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
             let packet = self.0.borrow_mut().inbox.pop_front().ok_or(io::ErrorKind::WouldBlock)?;
             buffer[..packet.len()].copy_from_slice(&packet);
@@ -2158,6 +2171,39 @@ mod controlled_io_tests {
             |e| matches!(e, Event::Response { token: actual, payload, .. } if actual == &token && payload == b"ok")
         ));
     }
+    #[test]
+    fn silent_peer_fails_message_layer_setup_at_the_csm_timer() {
+        let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
+        let mut client = Client::message_layer(
+            "127.0.0.1:5683".parse().unwrap(),
+            true,
+            Security::None,
+            None,
+            Limits {
+                maximum_pdu: 2048,
+                maximum_body: 4096,
+                maximum_options: 128,
+                maximum_retransmit: 2,
+                ack_timeout_ms: 1000,
+            },
+            Box::new(Scripted(wire.clone())),
+        )
+        .unwrap();
+        unsafe { coap_context_set_csm_timeout_ms(client.context, 10) };
+        let cutoff = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            client.poll().unwrap();
+            assert!(!client.ready());
+            if wire.borrow().events.iter().any(|e| matches!(e, Event::Session { code }
+                if coap_event_t::try_from(*code) == Ok(coap_event_t_COAP_EVENT_SESSION_FAILED))) {
+                break;
+            }
+            assert!(std::time::Instant::now() < cutoff);
+            std::thread::yield_now();
+        }
+        assert!(wire.borrow().written.iter().any(|p| p.get(1) == Some(&0xe5)));
+    }
+
     #[test]
     fn reliable_client_keeps_the_native_csm_timer_and_accepts_peer_csm() {
         ensure_coap_started();
@@ -2637,6 +2683,7 @@ mod controlled_io_tests {
             wire.borrow_mut().inbox.push_back(answer(&request, &options, b"ok"));
             let result = client.poll();
             assert_eq!(result.is_ok(), count == 129);
+            assert_eq!(wire.borrow().option_limit, (count > 129).then_some(129));
             assert_eq!(
                 wire.borrow()
                     .events
