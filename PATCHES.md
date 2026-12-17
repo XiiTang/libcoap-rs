@@ -564,9 +564,11 @@ Boundless's independent protected admission, ordering and Echo regression
 exercises all three outcomes. The authenticated Block1 and option-format
 regression also checks complete retry payload and preserves an active body
 after a malformed inner head. The test adapter can refuse the native saved
-payload copy without refusing the original send. The regression
-`independent_oscore_echo_answers_when_snapshot_payload_copy_fails` verifies
-the peer's 4.01 and the absence of a retry.
+payload copy without refusing the original send.
+Boundless's `independent_oscore_echo_answers_when_the_retry_copy_cannot_fit`
+exhausts the Command memory budget while Rust prepares the Echo retry.
+It verifies delivery of the peer's 4.01 without a retry on the wire.
+This path does not exercise the native snapshot copy refusal.
 
 ## Bounded supplied close output (#795)
 
