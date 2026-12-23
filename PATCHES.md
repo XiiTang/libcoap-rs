@@ -735,3 +735,14 @@ before an empty clear fetch, one
 live association and authenticated delivery after a replacement block.
 The consumer exercises split ciphertext, inner block progress, corruption,
 cumulative overflow and cancellation before the fetch write.
+
+## Reliable Ping responses (Boundless #2431)
+
+The libcoap submodule carries [libcoap #2306](https://github.com/obgm/libcoap/pull/2306)
+(2854f60862b1eceb11b945ec15418416fd9799e6) on 4.3.5b. The controlled
+client uses native signaling on supplied TCP streams, including streams
+secured by Boundless TLS. Without the backport the peer cannot correlate
+a nonempty Ping with the empty-token Pong. No Rust callback or retry policy
+changes. The native t_session_pong_token case checks dispatch and the
+Boundless tcp_pong_echoes_ping_token and tls_pong_echoes_ping_token cases
+check the wire. Drop the backport when the bundled release provides the fix.
