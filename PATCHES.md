@@ -746,3 +746,13 @@ a nonempty Ping with the empty-token Pong. No Rust callback or retry policy
 changes. The native t_session_pong_token case checks dispatch and the
 Boundless tcp_pong_echoes_ping_token and tls_pong_echoes_ping_token cases
 check the wire. Drop the backport when the bundled release provides the fix.
+
+## Callbacks that wait leave other clients running (Boundless #3376)
+
+libcoap has one lock for the process. The submodule now releases it around the
+certificate check, the OSCORE replay and sequence saves, and supplied writes,
+all of which can wait. `Client` is not `Send`, so no other thread can use its
+context meanwhile, and the callback contract that forbids re-entry still holds.
+`Callbacks` names the callbacks that may wait.
+`a_waiting_callback_leaves_other_clients_running` holds each of them on one
+thread until a client on another thread has finished an exchange.

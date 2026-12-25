@@ -74,6 +74,9 @@ pub enum ApplicationWrite {
     Written(io::Result<usize>),
     Withdrawn,
 }
+/// `write`, `write_application`, `verify`, `reserve_sender` and `save_replay`
+/// may wait. libcoap has one lock for the process and does not hold it during
+/// them, so clients on other threads go on. The other callbacks must not wait.
 pub trait Callbacks {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)>;
     fn write(&mut self, bytes: &[u8], peer: Option<SocketAddr>) -> io::Result<usize>;
@@ -3852,5 +3855,255 @@ mod controlled_io_tests {
             .map(|packet| token_of(packet))
             .collect::<Vec<_>>();
         assert_eq!(written, [vec![0x0a], vec![0x0c]], "C is sent and B never is");
+    }
+    /// A client whose callback waits. It is on its own thread, as every client
+    /// Boundless runs is.
+    mod waiting {
+        use std::{
+            net::UdpSocket,
+            sync::mpsc::{channel, Receiver, Sender},
+            thread,
+            time::Duration,
+        };
+
+        use super::*;
+
+        /// Reports a hang and is no part of what is tested.
+        const HANG: Duration = Duration::from_secs(10);
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum At {
+            Verify,
+            Reserve,
+            Replay,
+            Write,
+        }
+        struct Gate {
+            at: At,
+            entered: Sender<()>,
+            release: Receiver<()>,
+        }
+        struct Waiting {
+            wire: Scripted,
+            socket: Option<UdpSocket>,
+            gate: Option<Gate>,
+        }
+        impl Waiting {
+            fn reach(&mut self, at: At) {
+                if let Some(gate) = self.gate.take_if(|gate| gate.at == at) {
+                    gate.entered.send(()).unwrap();
+                    // The test releases it by dropping the sender.
+                    let _ = gate.release.recv();
+                }
+            }
+        }
+        impl Callbacks for Waiting {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
+                match &self.socket {
+                    Some(socket) => socket.recv_from(buffer).map(|(n, peer)| (n, Some(peer))),
+                    None => self.wire.read(buffer),
+                }
+            }
+
+            fn write(&mut self, bytes: &[u8], peer: Option<SocketAddr>) -> io::Result<usize> {
+                self.reach(At::Write);
+                match &self.socket {
+                    Some(socket) => socket.send_to(bytes, peer.unwrap()),
+                    None => self.wire.write(bytes, peer),
+                }
+            }
+
+            fn event(&mut self, event: Event) -> bool {
+                self.wire.event(event)
+            }
+
+            fn verify(&mut self, _: &[&[u8]]) -> bool {
+                self.reach(At::Verify);
+                true
+            }
+
+            fn reserve_sender(&mut self, _: u64) -> bool {
+                self.reach(At::Reserve);
+                true
+            }
+
+            fn save_replay(&mut self, _: &[u8], _: u64, _: u64, _: u8) -> bool {
+                self.reach(At::Replay);
+                true
+            }
+        }
+        const LIMITS: Limits = Limits {
+            maximum_pdu: 4096,
+            maximum_body: 4096,
+            maximum_options: 128,
+            maximum_retransmit: 2,
+            ack_timeout_ms: 1000,
+        };
+
+        fn protected(sender: u8, recipient: u8, gate: Option<Gate>) -> (Rc<std::cell::RefCell<Wire>>, Client) {
+            let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
+            let configuration = format!(
+                "master_secret,hex,\"0102030405060708090a0b0c0d0e0f10\"\nsender_id,hex,\"{sender:02x}\"\nrecipient_id,hex,\"{recipient:02x}\"\nrfc8613_b_1_2,bool,false\nrfc8613_b_2,bool,false\n"
+            );
+            let client = Client::message_layer(
+                "127.0.0.1:5683".parse().unwrap(),
+                false,
+                Security::None,
+                Some(Oscore {
+                    configuration: configuration.into_bytes().into(),
+                    sender_next: 0,
+                    replay: vec![],
+                }),
+                LIMITS,
+                Box::new(Waiting {
+                    wire: Scripted(wire.clone()),
+                    socket: None,
+                    gate,
+                }),
+            )
+            .unwrap();
+            (wire, client)
+        }
+
+        fn send(client: &mut Client) {
+            client
+                .prepare_message(
+                    Message {
+                        peer: client.peer(),
+                        token: &[0x71; 8],
+                        code: 4,
+                        confirmable: false,
+                        options: &[(11, b"absent".to_vec())],
+                        payload: &[],
+                    },
+                    RequestSize::Transmit,
+                    TagInsertion::Template,
+                )
+                .unwrap()
+                .send()
+                .unwrap();
+        }
+
+        /// Opens DTLS to a server on the same thread that presents a certificate.
+        fn open_dtls(gate: Gate) {
+            struct Server(*mut coap_context_t);
+            impl Drop for Server {
+                fn drop(&mut self) {
+                    unsafe { coap_free_context(self.0) }
+                }
+            }
+            ensure_coap_started();
+            let certificate = include_bytes!("../resources/test-keys/server/server.crt.pem");
+            let key = include_bytes!("../resources/test-keys/server/server.key.pem");
+            let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer = reservation.local_addr().unwrap();
+            drop(reservation);
+            let server = Server(unsafe { coap_new_context(ptr::null()) });
+            assert!(!server.0.is_null());
+            unsafe {
+                let mut pki: coap_dtls_pki_t = std::mem::zeroed();
+                pki.version = COAP_DTLS_PKI_SETUP_VERSION as u8;
+                pki.pki_key.key_type = coap_pki_key_t_COAP_PKI_KEY_PEM_BUF;
+                pki.pki_key.key.pem_buf = coap_pki_key_pem_buf_t {
+                    ca_cert: ptr::null(),
+                    ca_cert_len: 0,
+                    public_cert: certificate.as_ptr(),
+                    public_cert_len: certificate.len(),
+                    private_key: key.as_ptr(),
+                    private_key_len: key.len(),
+                };
+                assert_eq!(coap_context_set_pki(server.0, &pki), 1);
+                assert!(!coap_new_endpoint(
+                    server.0,
+                    CoapAddress::from(peer).as_raw_address(),
+                    coap_proto_t_COAP_PROTO_DTLS
+                )
+                .is_null());
+            }
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let mut client = Client::new(
+                peer,
+                false,
+                Security::Certificate {
+                    chain: vec![].into(),
+                    key: vec![].into(),
+                    sni: "localhost".into(),
+                },
+                None,
+                LIMITS,
+                Box::new(Waiting {
+                    wire: Scripted(Rc::default()),
+                    socket: Some(socket),
+                    gate: Some(gate),
+                }),
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + 3 * HANG;
+            while !client.ready() {
+                assert!(std::time::Instant::now() < deadline, "DTLS handshake did not complete");
+                assert!(unsafe { coap_io_process(server.0, 1) } >= 0);
+                client.poll().unwrap();
+            }
+        }
+
+        fn reach(gate: Gate) {
+            match gate.at {
+                At::Verify => open_dtls(gate),
+                At::Reserve | At::Write => {
+                    let (wire, mut client) = protected(1, 2, Some(gate));
+                    send(&mut client);
+                    assert_eq!(wire.borrow().written.len(), 1);
+                },
+                At::Replay => {
+                    let (peer_wire, mut peer) = protected(2, 1, None);
+                    send(&mut peer);
+                    let (wire, mut client) = protected(1, 2, Some(gate));
+                    wire.borrow_mut()
+                        .inbox
+                        .push_back(peer_wire.borrow_mut().written.pop().unwrap());
+                    client.poll().unwrap();
+                    assert_eq!(wire.borrow().written.len(), 1, "the protected answer");
+                },
+            }
+        }
+
+        fn exchange() {
+            let (wire, mut client) = scripted_client();
+            client
+                .request(&[0x71], 1, true, &[], vec![], RequestSize::Transmit)
+                .unwrap();
+            let sent = wire.borrow().written.last().unwrap().clone();
+            wire.borrow_mut().inbox.push_back(answer(&sent, &[], b"x"));
+            client.poll().unwrap();
+            assert!(wire
+                .borrow()
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Response { code: 69, .. })));
+        }
+
+        #[test]
+        fn a_waiting_callback_leaves_other_clients_running() {
+            let mut stalled = Vec::new();
+            for at in [At::Verify, At::Reserve, At::Replay, At::Write] {
+                let (entered, reached) = channel();
+                let (hold, release) = channel();
+                let waiting = thread::spawn(move || reach(Gate { at, entered, release }));
+                reached.recv_timeout(HANG).expect("the callback was not called");
+                let (finished, done) = channel();
+                let other = thread::spawn(move || {
+                    exchange();
+                    finished.send(()).unwrap();
+                });
+                if done.recv_timeout(HANG).is_err() {
+                    stalled.push(at);
+                }
+                drop(hold);
+                waiting.join().unwrap();
+                other.join().unwrap();
+            }
+            assert!(stalled.is_empty(), "{stalled:?} held every other client");
+        }
     }
 }
