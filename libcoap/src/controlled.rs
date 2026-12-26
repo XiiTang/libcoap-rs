@@ -136,6 +136,15 @@ pub enum Target {
     Unmatched,
     Session,
 }
+/// An elective occurrence removed before semantic processing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IgnoredOption {
+    pub number: u16,
+    pub occurrence: u32,
+    pub repeated: bool,
+    pub value: Vec<u8>,
+}
+
 /// An actual received message and its local target, captured before native side effects.
 /// Only the received-message callback can construct this projection.
 #[derive(Debug)]
@@ -144,12 +153,17 @@ pub struct PeerMessage {
     code: u8,
     message_id: i32,
     token: Vec<u8>,
+    ignored_options: Vec<IgnoredOption>,
     options: Vec<(u16, Vec<u8>)>,
     payload: Vec<u8>,
     target: Target,
     peer: SocketAddr,
 }
 impl PeerMessage {
+    pub fn ignored_options(&self) -> &[IgnoredOption] {
+        &self.ignored_options
+    }
+
     pub fn message_type(&self) -> u8 {
         self.message_type
     }
@@ -193,6 +207,7 @@ pub enum Event {
         code: u8,
         message_type: u8,
         mid: i32,
+        ignored_options: Vec<IgnoredOption>,
         options: Vec<(u16, Vec<u8>)>,
         payload: Vec<u8>,
         offset: usize,
@@ -1215,6 +1230,7 @@ unsafe fn data(session: *mut coap_session_t) -> *mut c_void {
 }
 struct Fields {
     token: Vec<u8>,
+    ignored_options: Vec<IgnoredOption>,
     options: Vec<(u16, Vec<u8>)>,
     payload: Vec<u8>,
     offset: usize,
@@ -1229,6 +1245,25 @@ unsafe fn read_fields(s: &mut State, pdu: *const coap_pdu_t) -> Option<Fields> {
     coap_option_iterator_init(pdu, &mut iterator, ptr::null());
     let mut options = Vec::new();
     let mut bytes = 0usize;
+    let mut ignored_options = Vec::new();
+    let mut cursor = coap_pdu_runtime_ignored(pdu);
+    while let Some(item) = cursor.as_ref() {
+        if item.occurrence == 0 || ignored_options.len() >= s.maximum_options {
+            s.callbacks.option_limit(s.maximum_options);
+            return None;
+        }
+        bytes = bytes.checked_add(item.value.length)?;
+        if bytes > s.maximum_pdu {
+            return None;
+        }
+        ignored_options.push(IgnoredOption {
+            number: item.number,
+            occurrence: item.occurrence,
+            repeated: item.repeated != 0,
+            value: std::slice::from_raw_parts(item.value.s, item.value.length).to_vec(),
+        });
+        cursor = item.next;
+    }
     loop {
         let option = coap_option_next(&mut iterator);
         if option.is_null() {
@@ -1236,7 +1271,7 @@ unsafe fn read_fields(s: &mut State, pdu: *const coap_pdu_t) -> Option<Fields> {
         }
         let length = coap_opt_length(option) as usize;
         bytes = bytes.saturating_add(length);
-        if options.len() >= s.maximum_options {
+        if options.len() + ignored_options.len() >= s.maximum_options {
             s.callbacks.option_limit(s.maximum_options);
             return None;
         }
@@ -1255,6 +1290,7 @@ unsafe fn read_fields(s: &mut State, pdu: *const coap_pdu_t) -> Option<Fields> {
         return None;
     }
     Some(Fields {
+        ignored_options,
         token: if token.length == 0 {
             vec![]
         } else {
@@ -1307,6 +1343,7 @@ unsafe extern "C" fn received(
             code: coap_pdu_get_code(pdu) as u8,
             message_id: coap_pdu_get_mid(pdu),
             token: fields.token,
+            ignored_options: fields.ignored_options,
             options: fields.options,
             payload: fields.payload,
             target,
@@ -1330,6 +1367,7 @@ unsafe fn response_fields(state: &mut State, session: *mut coap_session_t, pdu: 
         code: coap_pdu_get_code(pdu) as u8,
         message_type: coap_pdu_runtime_type(pdu) as u8,
         mid: coap_pdu_get_mid(pdu),
+        ignored_options: fields.ignored_options,
         options: fields.options,
         payload: fields.payload,
         offset: fields.offset,
@@ -2107,6 +2145,30 @@ mod controlled_io_tests {
         packet[4..4 + usize::from(packet[0] & 15)].to_vec()
     }
     #[test]
+    fn elective_omissions_keep_wire_positions_and_payload() {
+        let (wire, mut client) = scripted_client();
+        send(&mut client, &[1], 1, true, &[(4, vec![1]), (4, vec![2])], &[], RequestSize::Transmit).unwrap();
+        let request = wire.borrow().written[0].clone();
+        assert_eq!(decoded(&request).0, [(4, vec![1]), (4, vec![2])]);
+        let reply = answer(&request, &[0x40, 1, 3, 1, 4, 0x83, 0, 0, 42, 0x21, 1, 1, 7, 0x61, 5], b"ok");
+        wire.borrow_mut().inbox.push_back(reply);
+        client.poll().unwrap();
+        let state = wire.borrow();
+        let (options, ignored, payload) = state.events.iter().find_map(|e| match e {
+            Event::Response { options, ignored_options, payload, .. } => Some((options, ignored_options, payload)),
+            _ => None,
+        }).unwrap();
+        assert_eq!(options, &[(4, vec![3]), (14, vec![1]), (20, vec![5])]);
+        assert_eq!(payload, b"ok");
+        assert_eq!(ignored, &[
+            IgnoredOption { number: 4, occurrence: 1, repeated: false, value: vec![] },
+            IgnoredOption { number: 4, occurrence: 3, repeated: true, value: vec![4] },
+            IgnoredOption { number: 12, occurrence: 1, repeated: false, value: vec![0, 0, 42] },
+            IgnoredOption { number: 14, occurrence: 2, repeated: true, value: vec![7] },
+        ]);
+    }
+
+    #[test]
     fn outgoing_options_are_not_limited_by_the_receive_option_count() {
         let (wire, mut client) = scripted_client();
         let options = vec![(2048, Vec::new()); 129];
@@ -2464,7 +2526,7 @@ mod controlled_io_tests {
                 // then payload. Option 4 is a signaling option, not an ETag.
                 wire.borrow_mut()
                     .inbox
-                    .push_back(vec![0x70, code, 0x21, 7, 0x21, 9, 0xff, b'o', b'k']);
+                    .push_back(vec![0x90, code, 0x21, 7, 1, 8, 0x21, 9, 0xff, b'o', b'k']);
                 client.poll().unwrap();
                 let wire = wire.borrow();
                 let Event::Received(message) = &wire.events[0] else {
@@ -2475,6 +2537,9 @@ mod controlled_io_tests {
                 assert_eq!(message.code(), code);
                 assert!(message.token().is_empty());
                 assert_eq!(message.options(), &[(2, vec![7]), (4, vec![9])]);
+                assert_eq!(message.ignored_options(), &[IgnoredOption {
+                    number: 2, occurrence: 2, repeated: true, value: vec![8],
+                }]);
                 assert_eq!(message.payload(), b"ok");
                 if pending {
                     let nacks = wire

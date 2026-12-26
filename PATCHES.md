@@ -627,3 +627,10 @@ Read the configured context allowance only on the native expiry event.
 The caller needs the cause before generic disconnect. The silent peer
 uses 10 ms to distinguish this value from the inherited one second.
 The successful CSM and cancellation paths keep their existing deadlines.
+
+## Ignored elective options (Boundless #3296)
+
+Read the PDU's retained wire occurrences before the native callback returns.
+Count both lists against the receive limit. Preserve the original opaque values
+for received signaling and response selection. See elective_omissions_keep_wire_positions_and_payload
+and received_signaling_keeps_fields_and_peer_before_native_disconnect.
