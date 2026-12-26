@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 //! A single-thread-owned client using supplied I/O. The native engine owns all
-//! CoAP exchanges, retransmission, Observe, Block1/2, BERT, DTLS and OSCORE.
+//! message exchanges, retransmission, DTLS and OSCORE. The caller owns transfers.
 use std::{
     ffi::{c_void, CString},
     io,
@@ -26,12 +26,10 @@ pub enum ResponseDecision {
     Abandon,
     Stop,
 }
-/// How [`Client::request`] sizes the request it builds.
+/// How [`Client::prepare_message`] sizes a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestSize {
-    /// At what one message of the session carries
-    /// (`coap_session_max_pdu_size`), as upstream `coap_new_pdu` sizes a
-    /// request; libcoap sends a larger body as Block1.
+    /// Use the negotiated budget for one message. The caller selects blocks.
     Transmit,
     /// As one whole datagram of at most `maximum` bytes, header included, that
     /// libcoap never splits: a group request has no Block1 exchange.
@@ -40,14 +38,10 @@ pub enum RequestSize {
     /// maximum and room to insert mandatory continuation options.
     DatagramFollowup { maximum: usize },
 }
-/// Why [`Client::request`] sent nothing.
+/// A failure preparing or sending a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestError {
-    /// libcoap refused the request as too large for the size it is built
-    /// at, which is `maximum`: with [`RequestSize::Transmit`] the session's
-    /// message size, header excluded, and `observed` is absent, since libcoap
-    /// gives no room; with [`RequestSize::Datagram`] the datagram's maximum,
-    /// and `observed` is the whole encoded datagram.
+    /// The message exceeded the selected budget. Include its measured size when available.
     TooLarge {
         maximum: usize,
         observed: Option<usize>,
@@ -284,13 +278,6 @@ struct State {
     maximum_options: usize,
     selected_response: Option<(*const coap_pdu_t, Event)>,
     maximum_body: usize,
-}
-/// A controlled pre-release step could not completely hand off its notices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseNoticesError {
-    PartialFrame,
-    NoticeRefused,
-    Native,
 }
 
 /// Limits for the next application PDU, read without driving the native context.
@@ -560,15 +547,6 @@ impl Client {
         unsafe { coap_context_test_refuse_close_notice(self.context) };
     }
 
-    /// Refuse the next payload copy into a controlled OSCORE request snapshot.
-    #[cfg(feature = "native-test-adapter")]
-    pub fn refuse_oscore_snapshot_payload_for_tests(&mut self) {
-        unsafe extern "C" {
-            fn coap_context_test_refuse_oscore_snapshot_payload(context: *mut coap_context_t);
-        }
-        unsafe { coap_context_test_refuse_oscore_snapshot_payload(self.context) };
-    }
-
     /// Advance the native receive-state sweep past the idle timeout.
     #[cfg(feature = "native-test-adapter")]
     pub fn expire_block_state_for_tests(&mut self) {
@@ -576,17 +554,6 @@ impl Client {
             fn coap_session_test_expire_block_state(session: *mut coap_session_t);
         }
         unsafe { coap_session_test_expire_block_state(self.session) };
-    }
-
-    pub fn new(
-        peer: SocketAddr,
-        tcp: bool,
-        security: Security,
-        oscore: Option<Oscore>,
-        limits: Limits,
-        callbacks: Box<dyn Callbacks>,
-    ) -> Result<Self, &'static str> {
-        Self::open(peer, tcp, security, oscore, limits, callbacks, false)
     }
 
     /// Keep native message custody and let the supplied owner build each block.
@@ -597,18 +564,6 @@ impl Client {
         oscore: Option<Oscore>,
         limits: Limits,
         callbacks: Box<dyn Callbacks>,
-    ) -> Result<Self, &'static str> {
-        Self::open(peer, tcp, security, oscore, limits, callbacks, true)
-    }
-
-    fn open(
-        peer: SocketAddr,
-        tcp: bool,
-        security: Security,
-        oscore: Option<Oscore>,
-        limits: Limits,
-        callbacks: Box<dyn Callbacks>,
-        message_layer: bool,
     ) -> Result<Self, &'static str> {
         if !(64..=u32::MAX as usize).contains(&limits.maximum_pdu) || limits.maximum_body == 0 {
             return Err("invalid client limits");
@@ -656,17 +611,13 @@ impl Client {
             if coap_context_set_runtime_io(context, data, Some(read), Some(write), limits.maximum_pdu) != 1 {
                 return Err("controlled I/O unavailable");
             }
-            if message_layer {
-                if coap_context_set_runtime_message_layer(context) != 1 {
-                    return Err("controlled message layer unavailable");
-                }
-                coap_context_set_runtime_admit_response(context, Some(admit_response));
-                coap_context_set_runtime_outer(context, Some(outer));
-                coap_context_set_runtime_application_output(context, Some(preflight), Some(write_application));
-                coap_context_set_runtime_continuation(context, Some(continuation), Some(continuation_result));
-            } else {
-                coap_context_set_block_mode(context, COAP_BLOCK_USE_LIBCOAP);
+            if coap_context_set_runtime_message_layer(context) != 1 {
+                return Err("controlled message layer unavailable");
             }
+            coap_context_set_runtime_admit_response(context, Some(admit_response));
+            coap_context_set_runtime_outer(context, Some(outer));
+            coap_context_set_runtime_application_output(context, Some(preflight), Some(write_application));
+            coap_context_set_runtime_continuation(context, Some(continuation), Some(continuation_result));
             coap_context_set_csm_max_message_size(context, limits.maximum_pdu as u32);
             coap_register_response_handler(context, Some(response));
             coap_register_nack_handler(context, Some(nack));
@@ -925,120 +876,8 @@ impl Client {
         Ok((milliseconds != 0).then_some(std::time::Duration::from_millis(u64::from(milliseconds))))
     }
 
-    /// The largest request PDU the session transmits, excluding the fixed
-    /// header: the transmit MTU (the peer's CSM Max-Message-Size on a reliable
-    /// session) less any DTLS overhead, as `coap_session_max_pdu_size` answers.
-    pub fn transmit_pdu_maximum(&self) -> usize {
-        unsafe { coap_session_max_pdu_size(self.session) }
-    }
-
-    /// Builds and sends one request. libcoap decides whether it fits: with
-    /// [`RequestSize::Transmit`] the PDU is the session's message size, and a
-    /// token and options it cannot hold, or a body for which its room
-    /// (`coap_add_data_large_internal`) holds neither the whole body nor one
-    /// block, is refused as [`RequestError::TooLarge`]. With
-    /// [`RequestSize::Datagram`] the request is one datagram, measured as
-    /// libcoap encodes it, of at most `maximum` bytes. Any other refusal is
-    /// [`RequestError::Native`].
-    pub fn request(
-        &mut self,
-        token: &[u8],
-        code: u8,
-        confirmable: bool,
-        options: &[(u16, Vec<u8>)],
-        payload: Vec<u8>,
-        size: RequestSize,
-    ) -> Result<i32, RequestError> {
-        self.check()?;
-        if token.is_empty() || token.len() > 8 || !(1..=7).contains(&code) || payload.len() > self.maximum_body {
-            return Err("request limits exceeded".into());
-        }
-        if options.windows(2).any(|w| w[0].0 > w[1].0) {
-            return Err("option limits exceeded".into());
-        }
-        unsafe {
-            coap_session_set_runtime_peer(self.session, CoapAddress::from(self.peer).as_raw_address());
-            let pdu = match size {
-                RequestSize::Transmit => {
-                    // Size the request as upstream `coap_new_pdu` does: libcoap
-                    // splits a body into Block1 only beyond this size, so a
-                    // receive maximum here would send any smaller body as one
-                    // oversized message.
-                    let maximum = self.transmit_pdu_maximum();
-                    let pdu = bounded(confirmable, code, token, options, maximum)?;
-                    coap_pdu_set_mid(pdu, i32::from(coap_new_message_id(self.session)));
-                    let body = Box::new(Zeroizing::new(payload));
-                    let length = body.len();
-                    let pointer = body.as_ptr();
-                    let body = Box::into_raw(body);
-                    let mut too_large = 0;
-                    // Native API invokes release on both the failure and success paths.
-                    if coap_add_data_large_runtime_request(
-                        self.session,
-                        pdu,
-                        length,
-                        pointer,
-                        Some(release),
-                        body.cast(),
-                        &mut too_large,
-                    ) != 1
-                    {
-                        coap_delete_pdu(pdu);
-                        return Err(if too_large != 0 {
-                            RequestError::TooLarge {
-                                maximum,
-                                observed: None,
-                            }
-                        } else {
-                            "body rejected".into()
-                        });
-                    }
-                    pdu
-                },
-                // Plain data: libcoap starts no Block1 toward a group.
-                RequestSize::Datagram { maximum } | RequestSize::DatagramFollowup { maximum } => {
-                    let payload = Zeroizing::new(payload);
-                    let probe = build_request_pdu(confirmable, code, token, options, 0)?;
-                    let added = payload.is_empty() || coap_add_data(probe, payload.len(), payload.as_ptr()) == 1;
-                    let used = coap_pdu_runtime_used_size(probe);
-                    coap_delete_pdu(probe);
-                    if !added {
-                        return Err("body rejected".into());
-                    }
-                    // The four-byte header of a datagram (RFC 7252 section 3).
-                    let observed = 4 + used;
-                    if observed > maximum {
-                        return Err(RequestError::TooLarge {
-                            maximum,
-                            observed: Some(observed),
-                        });
-                    }
-                    // Built at exactly its size, so libcoap adds nothing to it.
-                    let pdu = build_request_pdu(confirmable, code, token, options, used)?;
-                    if !payload.is_empty() && coap_add_data(pdu, payload.len(), payload.as_ptr()) != 1 {
-                        coap_delete_pdu(pdu);
-                        return Err("body rejected".into());
-                    }
-                    coap_pdu_set_mid(pdu, i32::from(coap_new_message_id(self.session)));
-                    pdu
-                },
-            };
-            let mid = coap_send(self.session, pdu);
-            self.check()?;
-            if mid < 0 {
-                Err("request send failed".into())
-            } else {
-                Ok(mid)
-            }
-        }
-    }
-
     /// Forget every listed request's native state in one call.
-    ///
-    /// The call releases NSTART once it has removed an in-flight request, so a
-    /// caller ending several requests at once passes all their tokens: a
-    /// request delayed behind one of them is then sent, and none of the listed
-    /// ones is.
+    /// Call resume_output after all withdrawals to release delayed requests.
     pub fn forget(&mut self, tokens: &[&[u8]]) -> Result<(), &'static str> {
         self.check()?;
         let tokens = tokens
@@ -1054,35 +893,6 @@ impl Client {
             }
         }
         Ok(())
-    }
-
-    /// Hand off eligible cancellation notices before releasing the supplied session.
-    pub fn close_notices(&mut self) -> Result<(), CloseNoticesError> {
-        let result = unsafe { coap_session_runtime_close_notices(self.session) };
-        match result {
-            1 => Ok(()),
-            -1 => Err(CloseNoticesError::PartialFrame),
-            2 => Err(CloseNoticesError::NoticeRefused),
-            _ => Err(CloseNoticesError::Native),
-        }
-    }
-
-    /// Send the observation's one deregistration notice: a NON with Observe 1
-    /// and no body, in the registration's method. The caller ends and forgets
-    /// the observation without waiting for an answer.
-    pub fn cancel_observe(&mut self, token: &[u8]) -> Result<(), &'static str> {
-        self.check()?;
-        let mut token = token.to_vec();
-        unsafe {
-            let mut binary = coap_binary_t {
-                length: token.len(),
-                s: token.as_mut_ptr(),
-            };
-            if coap_cancel_observe(self.session, &mut binary, coap_pdu_type_t_COAP_MESSAGE_NON) == 0 {
-                return Err("observation not active");
-            }
-        }
-        self.check()
     }
 }
 impl Drop for Client {
@@ -1209,42 +1019,11 @@ unsafe extern "C" fn write_application(
     })
 }
 
-/// A PDU of `size` holding `token` and `options`. libcoap refuses a token
-/// or option the PDU cannot hold as it refuses an allocation, so a refused
-/// build is measured without a bound: [`RequestError::TooLarge`] when it
-/// is larger than `size`, the native refusal otherwise.
-unsafe fn bounded(
-    confirmable: bool,
-    code: u8,
-    token: &[u8],
-    options: &[(u16, Vec<u8>)],
-    size: usize,
-) -> Result<*mut coap_pdu_t, RequestError> {
-    match build_request_pdu(confirmable, code, token, options, size) {
-        Ok(pdu) => Ok(pdu),
-        Err(refused) => {
-            let probe = build_request_pdu(confirmable, code, token, options, 0)?;
-            let used = coap_pdu_runtime_used_size(probe);
-            coap_delete_pdu(probe);
-            if used > size {
-                Err(RequestError::TooLarge {
-                    maximum: size,
-                    observed: None,
-                })
-            } else {
-                Err(refused.into())
-            }
-        },
-    }
-}
-
-/// A PDU of `size` (0: no bound) holding `token` and `options`.
 unsafe fn build_request_pdu(
     confirmable: bool,
     code: u8,
     token: &[u8],
     options: &[(u16, Vec<u8>)],
-    size: usize,
 ) -> Result<*mut coap_pdu_t, &'static str> {
     let pdu = coap_pdu_init(
         if confirmable {
@@ -1254,7 +1033,7 @@ unsafe fn build_request_pdu(
         },
         code.into(),
         0,
-        size,
+        0,
     );
     if pdu.is_null() {
         return Err("request allocation failed");
@@ -1289,7 +1068,7 @@ unsafe fn build_measured(
     {
         return Err("request limits exceeded".into());
     }
-    let pdu = build_request_pdu(message.confirmable, message.code, message.token, message.options, 0)?;
+    let pdu = build_request_pdu(message.confirmable, message.code, message.token, message.options)?;
     let result = (|| {
         if let Some(echo) = echo {
             if coap_pdu_insert_runtime_echo(pdu, echo.as_ptr(), echo.len()) != 1 {
@@ -1606,7 +1385,7 @@ unsafe extern "C" fn outer(
                 return 0;
             },
             Some(Outer::Fetch { token, code, confirmable, options }) => {
-                let Ok(fetch) = build_request_pdu(confirmable, code, &token, &options, 0) else {
+                let Ok(fetch) = build_request_pdu(confirmable, code, &token, &options) else {
                     s.callbacks.continuation_refused("outer fetch rejected".into());
                     return 0;
                 };
@@ -1618,7 +1397,7 @@ unsafe extern "C" fn outer(
                     if message_type > 2 || options.iter().any(|(number, _)| *number == 23) {
                         return None;
                     }
-                    let full = build_request_pdu(false, code, &token, &options, 0).ok()?;
+                    let full = build_request_pdu(false, code, &token, &options).ok()?;
                     coap_pdu_set_mid(full, mid);
                     coap_pdu_set_type(full, message_type.into());
                     if coap_add_data(full, ciphertext.len(), ciphertext.as_ptr()) != 1 {
@@ -1757,9 +1536,6 @@ unsafe extern "C" fn event(session: *mut coap_session_t, code: coap_event_t) -> 
         0
     })
 }
-unsafe extern "C" fn release(_session: *mut coap_session_t, data: *mut c_void) {
-    drop(Box::from_raw(data.cast::<Zeroizing<Vec<u8>>>()));
-}
 unsafe extern "C" fn reserve(next: u64, data: *mut c_void) -> i32 {
     guarded(data, 0, |s| {
         let ok = s.callbacks.reserve_sender(next);
@@ -1823,6 +1599,26 @@ pub fn encode_uint(value: u64) -> Vec<u8> {
 #[cfg(test)]
 mod controlled_io_tests {
     use super::*;
+    fn send(
+        client: &mut Client,
+        token: &[u8],
+        code: u8,
+        confirmable: bool,
+        options: &[(u16, Vec<u8>)],
+        payload: &[u8],
+        size: RequestSize,
+    ) -> Result<i32, RequestError> {
+        let message = Message {
+            peer: client.peer(),
+            token,
+            code,
+            confirmable,
+            options,
+            payload,
+        };
+        client.prepare_message(message, size, TagInsertion::Template)?.send()
+    }
+
     struct Idle;
     impl Callbacks for Idle {
         fn read(&mut self, _: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
@@ -1848,7 +1644,7 @@ mod controlled_io_tests {
         configuration.into_bytes()
     }
     fn oscore_client(oscore: Oscore) -> Result<Client, &'static str> {
-        Client::new(
+        Client::message_layer(
             "127.0.0.1:5683".parse().unwrap(),
             false,
             Security::None,
@@ -1927,7 +1723,7 @@ mod controlled_io_tests {
     #[test]
     fn representable_retransmission_parameters_reach_the_native_session() {
         for (maximum_retransmit, ack_timeout_ms) in [(9, 1000), (1, 477_218)] {
-            let client = Client::new(
+            let client = Client::message_layer(
                 "127.0.0.1:5683".parse().unwrap(),
                 false,
                 Security::None,
@@ -1978,7 +1774,7 @@ mod controlled_io_tests {
                 maximum_retransmit,
                 ack_timeout_ms,
             };
-            let client = Client::new(
+            let client = Client::message_layer(
                 "127.0.0.1:5683".parse().unwrap(),
                 false,
                 Security::None,
@@ -1993,7 +1789,7 @@ mod controlled_io_tests {
                 let shifted = ticks.checked_mul(1 << maximum_retransmit).unwrap();
                 shifted.checked_mul(1000).unwrap();
             }
-            assert!(Client::new(
+            assert!(Client::message_layer(
                 "127.0.0.1:5683".parse().unwrap(),
                 false,
                 Security::None,
@@ -2018,6 +1814,10 @@ mod controlled_io_tests {
     }
     struct Scripted(Rc<std::cell::RefCell<Wire>>);
     impl Callbacks for Scripted {
+        fn admit_response(&mut self, _: &Event, _: bool) -> ResponseAdmission {
+            ResponseAdmission::Accept
+        }
+
         fn option_limit(&mut self, maximum: usize) {
             self.0.borrow_mut().option_limit = Some(maximum);
         }
@@ -2054,7 +1854,7 @@ mod controlled_io_tests {
     }
     fn scripted_client() -> (Rc<std::cell::RefCell<Wire>>, Client) {
         let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
-        let client = Client::new(
+        let client = Client::message_layer(
             "127.0.0.1:5683".parse().unwrap(),
             false,
             Security::None,
@@ -2107,9 +1907,7 @@ mod controlled_io_tests {
     fn a_reset_names_the_request_it_answers_before_its_nack() {
         let (wire, mut client) = scripted_client();
         let token = [0x71];
-        client
-            .request(&token, 1, true, &[], vec![], RequestSize::Transmit)
-            .unwrap();
+        send(&mut client, &token, 1, true, &[], &[], RequestSize::Transmit).unwrap();
         client.poll().unwrap();
         let sent = wire.borrow().written.last().unwrap().clone();
         wire.borrow_mut().inbox.push_back(reset(&sent));
@@ -2121,94 +1919,11 @@ mod controlled_io_tests {
         );
     }
     #[test]
-    fn a_reset_of_a_later_block2_block_names_the_application_token() {
-        let (wire, mut client) = scripted_client();
-        let token = [0x71];
-        client
-            .request(&token, 1, true, &[], vec![], RequestSize::Transmit)
-            .unwrap();
-        let first = wire.borrow().written.last().unwrap().clone();
-        wire.borrow_mut()
-            .inbox
-            .push_back(answer(&first, &[0xd1, 0x0a, 0x08], &[b'a'; 16]));
-        client.poll().unwrap();
-        let next = wire.borrow().written.last().unwrap().clone();
-        assert_ne!(&next[4..4 + usize::from(next[0] & 15)], &token);
-        wire.borrow_mut().events.clear();
-        wire.borrow_mut().inbox.push_back(reset(&next));
-        client.poll().unwrap();
-        assert_reset_then_nack(
-            &wire.borrow().events,
-            &token,
-            i32::from(u16::from_be_bytes([next[2], next[3]])),
-        );
-    }
-    // Reads the test's outgoing Block1 option to echo the actual block size.
-    fn block1(packet: &[u8]) -> Vec<u8> {
-        let mut cursor = 4 + usize::from(packet[0] & 15);
-        let mut number = 0usize;
-        fn extended(packet: &[u8], cursor: &mut usize, nibble: u8) -> usize {
-            match nibble {
-                0..=12 => usize::from(nibble),
-                13 => {
-                    let n = usize::from(packet[*cursor]) + 13;
-                    *cursor += 1;
-                    n
-                },
-                14 => {
-                    let n = usize::from(u16::from_be_bytes([packet[*cursor], packet[*cursor + 1]])) + 269;
-                    *cursor += 2;
-                    n
-                },
-                _ => panic!("invalid option"),
-            }
-        }
-        while cursor < packet.len() && packet[cursor] != 0xff {
-            let header = packet[cursor];
-            cursor += 1;
-            number += extended(packet, &mut cursor, header >> 4);
-            let length = extended(packet, &mut cursor, header & 15);
-            let value = &packet[cursor..cursor + length];
-            cursor += length;
-            if number == 27 {
-                return value.to_vec();
-            }
-        }
-        panic!("no Block1 option");
-    }
-    #[test]
-    fn a_reset_of_a_later_block1_block_names_the_application_token() {
-        let (wire, mut client) = scripted_client();
-        let token = [0x71];
-        client
-            .request(&token, 3, true, &[], vec![b'a'; 2048], RequestSize::Transmit)
-            .unwrap();
-        let first = wire.borrow().written.last().unwrap().clone();
-        let block = block1(&first);
-        let mut options = vec![0xd0 | block.len() as u8, 14];
-        options.extend(block);
-        let mut continued = answer(&first, &options, &[]);
-        continued[1] = 95;
-        continued.pop(); // no payload marker on the empty 2.31
-        wire.borrow_mut().inbox.push_back(continued);
-        client.poll().unwrap();
-        let next = wire.borrow().written.last().unwrap().clone();
-        assert_ne!(&next[2..4], &first[2..4]);
-        wire.borrow_mut().events.clear();
-        wire.borrow_mut().inbox.push_back(reset(&next));
-        client.poll().unwrap();
-        assert_reset_then_nack(
-            &wire.borrow().events,
-            &token,
-            i32::from(u16::from_be_bytes([next[2], next[3]])),
-        );
-    }
-    #[test]
     fn a_multicast_non_reset_keeps_its_individual_source_snapshot() {
         let group: SocketAddr = "239.255.0.1:5683".parse().unwrap();
         let source: SocketAddr = "127.0.0.1:5683".parse().unwrap();
         let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
-        let mut client = Client::new(
+        let mut client = Client::message_layer(
             group,
             false,
             Security::None,
@@ -2223,9 +1938,7 @@ mod controlled_io_tests {
             Box::new(Scripted(wire.clone())),
         )
         .unwrap();
-        client
-            .request(&[0x71], 1, false, &[], vec![], RequestSize::Transmit)
-            .unwrap();
+        send(&mut client, &[0x71], 1, false, &[], &[], RequestSize::Transmit).unwrap();
         let request = wire.borrow().written.last().unwrap().clone();
         assert_eq!((request[0] >> 4) & 3, 1);
         wire.borrow_mut().inbox.push_back(reset(&request));
@@ -2255,9 +1968,7 @@ mod controlled_io_tests {
     fn an_unknown_reset_names_no_request() {
         let (wire, mut client) = scripted_client();
         let token = [0x71];
-        client
-            .request(&token, 1, true, &[], vec![], RequestSize::Transmit)
-            .unwrap();
+        send(&mut client, &token, 1, true, &[], &[], RequestSize::Transmit).unwrap();
         let request = wire.borrow().written.last().unwrap().clone();
         let unknown = u16::from_be_bytes([request[2], request[3]])
             .wrapping_add(1)
@@ -2327,7 +2038,7 @@ mod controlled_io_tests {
             timeout
         };
         let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
-        let mut client = Client::new(
+        let mut client = Client::message_layer(
             "127.0.0.1:5683".parse().unwrap(),
             true,
             Security::None,
@@ -2360,9 +2071,7 @@ mod controlled_io_tests {
     fn external_wait_preserves_a_silent_peers_retransmission() {
         let (wire, mut client) = scripted_client();
         let token = [0x71];
-        client
-            .request(&token, 1, true, &[], Vec::new(), RequestSize::Transmit)
-            .unwrap();
+        send(&mut client, &token, 1, true, &[], &[], RequestSize::Transmit).unwrap();
         assert_eq!(wire.borrow().written.len(), 1);
         let wait = client
             .prepare_wait()
@@ -2380,163 +2089,14 @@ mod controlled_io_tests {
         }
         client.forget(&[&token]).unwrap();
     }
-    #[allow(
-        clippy::unnecessary_cast,
-        reason = "bindgen emits signed C enums on MSVC and unsigned C enums elsewhere; preserve the raw bits"
-    )]
-    fn body_incomplete(events: &[Event], expected: &[u8]) -> bool {
-        events.iter().any(|event| {
-            matches!(
-                event,
-                Event::Nack { token, reason, .. }
-                    if token == expected && *reason == coap_nack_reason_t_COAP_NACK_BODY_INCOMPLETE as u32
-            )
-        })
-    }
-    #[test]
-    fn a_streamed_body_that_cannot_complete_fails_its_own_request_without_another() {
-        // ETag 7, Block2 0/M/16, Size2 32.
-        let first = [0x41, 7, 0xd1, 6, 0x08, 0x51, 32];
-        for (case, second) in [
-            // The representation changed: ETag 8.
-            ("etag", vec![0x41, 8, 0xd1, 6, 0x10, 0x51, 32]),
-            // Content-Format 50 where the first block had none.
-            ("content-format", vec![0x41, 7, 0x81, 50, 0xb1, 0x10, 0x51, 32]),
-            // The first block had an ETag; this one has none.
-            ("missing etag", vec![0xd1, 10, 0x10, 0x51, 32]),
-        ] {
-            let (wire, mut client) = scripted_client();
-            client
-                .request(
-                    &[1],
-                    2,
-                    true,
-                    &[(11, b"report".to_vec())],
-                    b"body".to_vec(),
-                    RequestSize::Transmit,
-                )
-                .unwrap();
-            client.poll().unwrap();
-            let request = wire.borrow().written.last().unwrap().clone();
-            assert_eq!(request[1], 2, "{case}: the declared POST");
-            wire.borrow_mut().inbox.push_back(answer(&request, &first, &[b'a'; 16]));
-            client.poll().unwrap();
-            let next = wire.borrow().written.last().unwrap().clone();
-            assert_ne!(next, request, "{case}: the second block is requested");
-            wire.borrow_mut().inbox.push_back(answer(&next, &second, &[b'b'; 16]));
-            client.poll().unwrap();
-            client.poll().unwrap();
-            let wire = wire.borrow();
-            let requests = wire.written.iter().filter(|packet| packet[1] != 0).count();
-            assert_eq!(requests, 2, "{case}: nothing is requested again");
-            let responses = wire
-                .events
-                .iter()
-                .filter(|e| matches!(e, Event::Response { .. }))
-                .count();
-            assert_eq!(responses, 1, "{case}: only the first block is delivered");
-            assert!(body_incomplete(&wire.events, &[1]), "{case}: {:?}", wire.events);
-        }
-    }
-    /// A message of `kind` (0 CON, 1 NON) with `code` echoing `request`'s token.
-    fn message(kind: u8, code: u8, mid: u16, token: &[u8], options: &[u8], payload: &[u8]) -> Vec<u8> {
-        let mut message = vec![0x40 | (kind << 4) | token.len() as u8, code];
-        message.extend_from_slice(&mid.to_be_bytes());
-        message.extend_from_slice(token);
-        message.extend_from_slice(options);
-        if !payload.is_empty() {
-            message.push(0xff);
-            message.extend_from_slice(payload);
-        }
-        message
-    }
-    /// The Message ID a NON response echoes for libcoap to match its request.
-    fn mid_of(packet: &[u8]) -> u16 {
-        u16::from_be_bytes([packet[2], packet[3]])
-    }
     fn token_of(packet: &[u8]) -> Vec<u8> {
         packet[4..4 + usize::from(packet[0] & 15)].to_vec()
-    }
-    /// ETag `etag`, Observe `serial` when given, Block2 `number`/M/16 and Size2 32.
-    fn block2(etag: u8, serial: Option<u8>, number: u8, more: bool) -> Vec<u8> {
-        let mut options = vec![0x41, etag];
-        let mut last = 4;
-        if let Some(serial) = serial {
-            options.extend_from_slice(&[0x21, serial]);
-            last = 6;
-        }
-        options.extend_from_slice(&[0xd1, 23 - 13 - last, (number << 4) | if more { 8 } else { 0 }, 0x51, 32]);
-        options
-    }
-    fn responses_of(wire: &Wire) -> Vec<Vec<u8>> {
-        wire.events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Response { payload, .. } => Some(payload.clone()),
-                _ => None,
-            })
-            .collect()
-    }
-    /// Registers an observation on token 1 and answers it with one whole
-    /// notification, serial 1.
-    fn observing() -> (Rc<std::cell::RefCell<Wire>>, Client) {
-        let (wire, mut client) = scripted_client();
-        client
-            .request(
-                &[1],
-                1,
-                true,
-                &[(6, vec![]), (11, b"obs".to_vec())],
-                vec![],
-                RequestSize::Transmit,
-            )
-            .unwrap();
-        client.poll().unwrap();
-        let request = wire.borrow().written.last().unwrap().clone();
-        wire.borrow_mut()
-            .inbox
-            .push_back(answer(&request, &[0x61, 1], b"first"));
-        client.poll().unwrap();
-        assert_eq!(responses_of(&wire.borrow()), vec![b"first".to_vec()]);
-        (wire, client)
-    }
-    #[test]
-    fn a_body_whose_blocks_outrun_tracking_fails_its_own_request_without_another() {
-        let (wire, mut client) = scripted_client();
-        client
-            .request(&[1], 1, true, &[(11, b"large".to_vec())], vec![], RequestSize::Transmit)
-            .unwrap();
-        client.poll().unwrap();
-        // Each answer skips the block asked for, so every block opens a new
-        // received range: libcoap tracks three, and the fourth answer overflows.
-        for number in [0u8, 2, 4, 6] {
-            let request = wire.borrow().written.last().unwrap().clone();
-            // ETag 7, Block2 number/M/16, Size2 128.
-            let options = [0x41, 7, 0xd1, 6, (number << 4) | 8, 0x51, 128];
-            wire.borrow_mut()
-                .inbox
-                .push_back(answer(&request, &options, &[number; 16]));
-            client.poll().unwrap();
-        }
-        client.poll().unwrap();
-        let wire = wire.borrow();
-        let requests = wire.written.iter().filter(|packet| packet[1] != 0).count();
-        assert_eq!(requests, 4, "the request and one continuation per tracked block");
-        let responses = wire
-            .events
-            .iter()
-            .filter(|e| matches!(e, Event::Response { .. }))
-            .count();
-        assert_eq!(responses, 3, "the overflowing block is not delivered");
-        assert!(body_incomplete(&wire.events, &[1]), "{:?}", wire.events);
     }
     #[test]
     fn outgoing_options_are_not_limited_by_the_receive_option_count() {
         let (wire, mut client) = scripted_client();
         let options = vec![(2048, Vec::new()); 129];
-        client
-            .request(&[1], 1, false, &options, Vec::new(), RequestSize::Transmit)
-            .unwrap();
+        send(&mut client, &[1], 1, false, &options, &[], RequestSize::Transmit).unwrap();
         let wire = wire.borrow();
         assert_eq!(wire.written.len(), 1);
         let packet = &wire.written[0];
@@ -2614,7 +2174,7 @@ mod controlled_io_tests {
             server.add_endpoint_dtls(peer).unwrap();
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
             socket.set_nonblocking(true).unwrap();
-            let mut client = Client::new(
+            let mut client = Client::message_layer(
                 peer,
                 false,
                 Security::Psk {
@@ -2700,7 +2260,7 @@ mod controlled_io_tests {
         }
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
-        let mut client = Client::new(
+        let mut client = Client::message_layer(
             peer,
             false,
             Security::Psk {
@@ -2745,7 +2305,7 @@ mod controlled_io_tests {
             ),
             (1, PSK_KEY_MAXIMUM_BYTES + 1, "PSK key exceeds native PSK_MAX_PSK_LEN"),
         ] {
-            let result = Client::new(
+            let result = Client::message_layer(
                 "127.0.0.1:5684".parse().unwrap(),
                 false,
                 Security::Psk {
@@ -2771,7 +2331,7 @@ mod controlled_io_tests {
     fn the_supplied_receive_option_limit_still_protects_the_callback() {
         for count in [129, 130] {
             let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
-            let mut client = Client::new(
+            let mut client = Client::message_layer(
                 "127.0.0.1:5683".parse().unwrap(),
                 false,
                 Security::None,
@@ -2786,9 +2346,7 @@ mod controlled_io_tests {
                 Box::new(Scripted(wire.clone())),
             )
             .unwrap();
-            client
-                .request(&[1], 1, true, &[], Vec::new(), RequestSize::Transmit)
-                .unwrap();
+            send(&mut client, &[1], 1, true, &[], &[], RequestSize::Transmit).unwrap();
             let request = wire.borrow().written[0].clone();
             let mut options = vec![0xe0, 0x06, 0xf3];
             options.resize(options.len() + count - 1, 0);
@@ -2817,7 +2375,7 @@ mod controlled_io_tests {
             vec![1; PSK_KEY_MAXIMUM_BYTES + 1],
         ] {
             let valid = !key.is_empty() && key.len() <= PSK_KEY_MAXIMUM_BYTES;
-            let result = Client::new(
+            let result = Client::message_layer(
                 "127.0.0.1:5684".parse().unwrap(),
                 false,
                 Security::Psk {
@@ -2863,7 +2421,7 @@ mod controlled_io_tests {
             for pending in [false, true] {
                 let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
                 let peer = "127.0.0.1:5683".parse().unwrap();
-                let mut client = Client::new(
+                let mut client = Client::message_layer(
                     peer,
                     true,
                     Security::None,
@@ -2882,12 +2440,10 @@ mod controlled_io_tests {
                 client.poll().unwrap();
                 assert!(client.ready());
                 if pending {
-                    client
-                        .request(&[0x71], 1, true, &[], vec![], RequestSize::Transmit)
-                        .unwrap();
-                    client
-                        .request(&[0x72], 1, true, &[], vec![], RequestSize::Transmit)
-                        .unwrap();
+                    let before = wire.borrow().written.len();
+                    send(&mut client, &[0x71], 1, true, &[], &[], RequestSize::Transmit).unwrap();
+                    send(&mut client, &[0x72], 1, true, &[], &[], RequestSize::Transmit).unwrap();
+                    assert_eq!(wire.borrow().written.len(), before + 2);
                 }
                 wire.borrow_mut().events.clear();
                 // RFC 8323 length excludes code/token: raw option 2, raw option 4,
@@ -2918,8 +2474,9 @@ mod controlled_io_tests {
                             _ => None,
                         })
                         .collect::<Vec<_>>();
-                    assert!(!nacks.is_empty());
-                    assert!(nacks.iter().all(|token| token == &[0x71] || token == &[0x72]));
+                    // Both reliable requests were written. With no native block records
+                    // or queued writes, disconnect cannot attribute the NACK to either.
+                    assert_eq!(nacks, [Vec::<u8>::new()]);
                 }
                 assert!(!client.ready());
             }
@@ -3206,179 +2763,6 @@ mod controlled_io_tests {
         }
         (options, Vec::new())
     }
-    #[test]
-    fn a_request_body_above_the_transmit_mtu_is_sent_as_block1_under_a_larger_receive_maximum() {
-        let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
-        let mut client = Client::new(
-            "127.0.0.1:5683".parse().unwrap(),
-            false,
-            Security::None,
-            None,
-            Limits {
-                maximum_pdu: 65507,
-                maximum_body: 65536,
-                maximum_options: 128,
-                maximum_retransmit: 4,
-                ack_timeout_ms: 2000,
-            },
-            Box::new(Scripted(wire.clone())),
-        )
-        .unwrap();
-        let mtu = client.transmit_pdu_maximum();
-        assert!(mtu < 4000, "the native default transmit MTU: {mtu}");
-        let body = (0..=255u8).cycle().take(4000).collect::<Vec<_>>();
-        client
-            .request(&[0x71], 3, true, &[], body.clone(), RequestSize::Transmit)
-            .unwrap();
-        let mut received = Vec::new();
-        for _ in 0..64 {
-            client.poll().unwrap();
-            let Some(sent) = wire.borrow_mut().written.pop() else {
-                continue;
-            };
-            assert!(
-                sent.len() <= mtu + 4,
-                "one datagram within the transmit MTU: {}",
-                sent.len()
-            );
-            let (options, payload) = decoded(&sent);
-            let block = options
-                .iter()
-                .find(|(number, _)| *number == 27)
-                .expect("Block1")
-                .1
-                .clone();
-            let value = block.iter().fold(0u32, |v, b| (v << 8) | u32::from(*b));
-            assert_eq!(value >> 4, received.len() as u32 / (16 << (value & 7)));
-            received.extend_from_slice(&payload);
-            let more = value & 8 != 0;
-            let token = usize::from(sent[0] & 15);
-            let mut reply = vec![0x60 | token as u8, if more { 95 } else { 68 }, sent[2], sent[3]];
-            reply.extend_from_slice(&sent[4..4 + token]);
-            reply.extend_from_slice(&[0xd0 | block.len() as u8, 14]);
-            reply.extend_from_slice(&block);
-            wire.borrow_mut().inbox.push_back(reply);
-            if !more {
-                break;
-            }
-        }
-        assert_eq!(received, body);
-        client.poll().unwrap();
-        assert!(wire
-            .borrow()
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::Response { code: 68, .. })));
-    }
-    /// Options whose encoding brings an 8-byte token and them to `envelope`
-    /// bytes (at least 15 + 269): one elective option, after an empty
-    /// `prefix` option when one is given. An empty Location-Query (20) leaves
-    /// Block1 a delta of 7; an empty Q-Block1 (19) is one libcoap removes
-    /// without Q-Block support before it measures the room.
-    fn sized_options(envelope: usize, prefix: Option<u16>) -> Vec<(u16, Vec<u8>)> {
-        match prefix {
-            Some(number) => vec![(number, Vec::new()), (2048, vec![b'o'; envelope - 15])],
-            None => vec![(2048, vec![b'o'; envelope - 13])],
-        }
-    }
-    /// Whether libcoap itself adds `body` to a request of `envelope`,
-    /// bypassing the client and sending nothing. Only a refusal leaves no
-    /// native state behind.
-    fn native_adds(client: &Client, envelope: usize, prefix: Option<u16>, body: &[u8]) -> bool {
-        unsafe {
-            let Ok(pdu) = build_request_pdu(
-                true,
-                3,
-                &[7; 8],
-                &sized_options(envelope, prefix),
-                client.transmit_pdu_maximum(),
-            ) else {
-                return false;
-            };
-            let added =
-                coap_add_data_large_request(client.session, pdu, body.len(), body.as_ptr(), None, ptr::null_mut());
-            if added != 1 {
-                coap_delete_pdu(pdu);
-            }
-            added == 1
-        }
-    }
-    #[test]
-    fn a_request_is_refused_as_too_large_exactly_where_libcoap_refuses_it() {
-        for oscore in [false, true] {
-            for prefix in [None, Some(20), Some(19)] {
-                // An empty and a 17-byte body that go whole, and a 100-byte one
-                // that is split, which crosses both of libcoap's size steps.
-                for body in [Vec::new(), vec![b'b'; 17], vec![b'b'; 100]] {
-                    let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
-                    let mut client = Client::new(
-                        "127.0.0.1:5683".parse().unwrap(),
-                        false,
-                        Security::None,
-                        oscore.then(|| Oscore {
-                            configuration: oscore_configuration(1, 0).into(),
-                            sender_next: 0,
-                            replay: vec![],
-                        }),
-                        Limits {
-                            maximum_pdu: 65507,
-                            maximum_body: 4096,
-                            maximum_options: 128,
-                            maximum_retransmit: 4,
-                            ack_timeout_ms: 2000,
-                        },
-                        Box::new(Scripted(wire.clone())),
-                    )
-                    .unwrap();
-                    let pdu = client.transmit_pdu_maximum();
-                    let case = format!("oscore {oscore}, prefix {prefix:?}, {} B", body.len());
-                    // From one byte more than the message holds, down to the
-                    // first envelope the client sends. NON, so NSTART defers
-                    // none of them behind another.
-                    let mut envelope = pdu + 1;
-                    let sent = loop {
-                        let before = wire.borrow().written.len();
-                        match client.request(
-                            &[1; 8],
-                            3,
-                            false,
-                            &sized_options(envelope, prefix),
-                            body.clone(),
-                            RequestSize::Transmit,
-                        ) {
-                            Ok(_) => break envelope,
-                            Err(refused) => {
-                                assert_eq!(
-                                    refused,
-                                    RequestError::TooLarge {
-                                        maximum: pdu,
-                                        observed: None
-                                    },
-                                    "{case}, {envelope} B"
-                                );
-                                assert_eq!(wire.borrow().written.len(), before, "a refused request writes nothing");
-                            },
-                        }
-                        envelope -= 1;
-                        assert!(envelope > pdu - 100, "{case}: nothing sent");
-                    };
-                    // libcoap's own boundary: it refuses one byte more itself.
-                    assert!(!native_adds(&client, sent + 1, prefix, &body), "{case}, {sent} B");
-                    if !oscore {
-                        let written = wire.borrow().written.last().cloned().unwrap();
-                        let (options, payload) = decoded(&written);
-                        let split = body.len() > 17;
-                        assert_eq!(payload.len(), if split { 16 } else { body.len() }, "{case}");
-                        assert_eq!(options.iter().any(|(number, _)| *number == 27), split, "{case}: Block1");
-                        assert!(
-                            options.iter().all(|(number, _)| *number != 19),
-                            "{case}: Q-Block1 removed"
-                        );
-                    }
-                }
-            }
-        }
-    }
     /// A reliable peer the test feeds by hand.
     struct Reliable(Rc<std::cell::RefCell<Wire>>);
     impl Callbacks for Reliable {
@@ -3408,7 +2792,7 @@ mod controlled_io_tests {
                 "11".repeat(7),
                 "22".repeat(32)
             );
-            let mut client = Client::new(
+            let mut client = Client::message_layer(
                 "127.0.0.1:5683".parse().unwrap(),
                 true,
                 Security::None,
@@ -3432,16 +2816,11 @@ mod controlled_io_tests {
             client.poll().unwrap();
             assert!(client.ready(), "the peer's CSM establishes the session");
             let before = wire.borrow().written.len();
-            let result = client.request(&[1; 8], 1, true, &[], Vec::new(), RequestSize::Transmit);
+            let result = send(&mut client, &[1; 8], 1, true, &[], &[], RequestSize::Transmit);
             if oscore {
-                // 61 bytes less Echo (43) and OSCORE (58) leaves no room at
-                // all, and libcoap refuses even an empty body.
-                assert_eq!(
-                    result,
-                    Err(RequestError::TooLarge {
-                        maximum: client.transmit_pdu_maximum(),
-                        observed: None
-                    })
+                assert!(
+                    matches!(result, Err(RequestError::TooLarge { maximum: 64, observed: Some(n) }) if n > 64),
+                    "{result:?}"
                 );
                 assert_eq!(wire.borrow().written.len(), before, "a refused request writes nothing");
             } else {
@@ -3456,12 +2835,13 @@ mod controlled_io_tests {
         let body = (0..=255u8).cycle().take(4000).collect::<Vec<_>>();
         let whole = 4 + 8 + 1 + body.len();
         assert_eq!(
-            client.request(
+            send(
+                &mut client,
                 &[1; 8],
                 3,
                 false,
                 &[],
-                body.clone(),
+                &body,
                 RequestSize::Datagram { maximum: whole - 1 }
             ),
             Err(RequestError::TooLarge {
@@ -3470,16 +2850,16 @@ mod controlled_io_tests {
             })
         );
         assert!(wire.borrow().written.is_empty(), "a refused request writes nothing");
-        client
-            .request(
-                &[1; 8],
-                3,
-                false,
-                &[],
-                body.clone(),
-                RequestSize::Datagram { maximum: whole },
-            )
-            .unwrap();
+        send(
+            &mut client,
+            &[1; 8],
+            3,
+            false,
+            &[],
+            &body,
+            RequestSize::Datagram { maximum: whole },
+        )
+        .unwrap();
         let wire = wire.borrow();
         assert_eq!(wire.written.len(), 1);
         let sent = &wire.written[0];
@@ -3498,6 +2878,10 @@ mod controlled_io_tests {
             received: Rc<std::cell::Cell<usize>>,
         }
         impl Callbacks for Stream {
+            fn admit_response(&mut self, _: &Event, _: bool) -> ResponseAdmission {
+                ResponseAdmission::Accept
+            }
+
             fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)> {
                 use std::io::Read;
                 let n = self.input.read(buffer)?;
@@ -3540,7 +2924,7 @@ mod controlled_io_tests {
             input.extend_from_slice(&[69, 1, 0xff]);
             input.resize(input.len() + payload_size, 0x5a);
             let received = Rc::new(std::cell::Cell::new(0));
-            let mut client = Client::new(
+            let mut client = Client::message_layer(
                 "127.0.0.1:5683".parse().unwrap(),
                 true,
                 Security::None,
@@ -3558,10 +2942,6 @@ mod controlled_io_tests {
                 }),
             )
             .unwrap();
-            // Register the exchange before its hand-authored response arrives.
-            client
-                .request(&[1], 1, false, &[], Vec::new(), RequestSize::Transmit)
-                .unwrap();
             let mut failed = false;
             for _ in 0..(payload_size / 64 + 1024) {
                 if client.poll().is_err() {
@@ -3584,7 +2964,7 @@ mod controlled_io_tests {
     #[test]
     fn supplied_io_polls_without_native_socket_descriptors() {
         for tcp in [false, true] {
-            let mut client = Client::new(
+            let mut client = Client::message_layer(
                 "127.0.0.1:5683".parse().unwrap(),
                 tcp,
                 Security::None,
@@ -3605,200 +2985,12 @@ mod controlled_io_tests {
         }
     }
 
-    /// The requests written from `from` on (empty ACKs and Resets excluded).
-    fn requests_after(wire: &Wire, from: usize) -> Vec<Vec<u8>> {
-        wire.written[from..]
-            .iter()
-            .filter(|packet| (1..32).contains(&packet[1]))
-            .cloned()
-            .collect()
-    }
-    /// `packet` is the one deregistration notice: a NON in `code` on `token`
-    /// with Observe 1, no payload, and no option describing a body.
-    fn assert_notice(packet: &[u8], code: u8, token: &[u8]) {
-        assert_eq!(packet[0] >> 4 & 3, 1, "the notice is a NON");
-        assert_eq!(packet[1], code, "the notice keeps the registration's method");
-        assert_eq!(token_of(packet), token, "the notice's token on the wire");
-        assert_bodyless(packet);
-    }
-    fn assert_bodyless(packet: &[u8]) {
-        let (options, payload) = decoded(packet);
-        assert!(payload.is_empty(), "the notice carries no body");
-        assert!(options.contains(&(6, vec![1])), "Observe 1: {options:?}");
-        assert!(
-            !options.iter().any(|(number, _)| matches!(number, 19 | 27 | 60)),
-            "no Block1, Q-Block1 or Size1: {options:?}"
-        );
-    }
-    /// The piggybacked 4.01 asking `request` to be resent with Echo `value`.
-    fn echo_challenge(request: &[u8], value: &[u8]) -> Vec<u8> {
-        // Echo is option 252: delta 13 + 239, then the value's length.
-        let mut options = vec![0xd0 | value.len() as u8, 239];
-        options.extend_from_slice(value);
-        let mut challenge = answer(request, &options, &[]);
-        challenge[1] = 129;
-        challenge.pop();
-        challenge
-    }
-    /// Registers an observation on `token` with `code` and `body`, answering
-    /// each Block1 block with 2.31 and the completing request with Observe 1.
-    /// With `echo_final`, the completing request is first answered 4.01 Echo.
-    /// Answers the token the peer registered.
-    fn register(
-        wire: &Rc<std::cell::RefCell<Wire>>,
-        client: &mut Client,
-        token: &[u8],
-        code: u8,
-        body: Vec<u8>,
-        echo_final: bool,
-    ) -> (Vec<u8>, usize) {
-        client
-            .request(token, code, true, &[(6, vec![])], body, RequestSize::Transmit)
-            .unwrap();
-        client.poll().unwrap();
-        let mut blocks = 0;
-        let mut echoed = !echo_final;
-        loop {
-            let sent = wire.borrow().written.last().unwrap().clone();
-            blocks += 1;
-            let more = decoded(&sent)
-                .0
-                .iter()
-                .find(|(number, _)| *number == 27)
-                .is_some_and(|(_, value)| value.last().is_some_and(|last| last & 8 != 0));
-            if more {
-                let block = block1(&sent);
-                let mut options = vec![0xd0 | block.len() as u8, 14];
-                options.extend(block);
-                let mut continued = answer(&sent, &options, &[]);
-                continued[1] = 95;
-                continued.pop();
-                wire.borrow_mut().inbox.push_back(continued);
-            } else if !echoed {
-                echoed = true;
-                wire.borrow_mut().inbox.push_back(echo_challenge(&sent, b"fresh"));
-            } else {
-                wire.borrow_mut().inbox.push_back(answer(&sent, &[0x61, 1], b"first"));
-                client.poll().unwrap();
-                return (token_of(&sent), blocks);
-            }
-            client.poll().unwrap();
-        }
-    }
-    /// Deregisters `token` as Boundless does (notice, then forget) and answers
-    /// the requests written for it.
-    fn deregister(wire: &Rc<std::cell::RefCell<Wire>>, client: &mut Client, token: &[u8]) -> Vec<Vec<u8>> {
-        let from = wire.borrow().written.len();
-        client.cancel_observe(token).unwrap();
-        client.forget(&[token]).unwrap();
-        client.poll().unwrap();
-        requests_after(&wire.borrow(), from)
-    }
-    #[test]
-    fn a_get_observation_is_deregistered_by_one_bodyless_non_on_its_token() {
-        let (wire, mut client) = observing();
-        let notices = deregister(&wire, &mut client, &[1]);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_notice(&notices[0], 1, &[1]);
-    }
-    #[test]
-    fn a_get_observation_resent_with_echo_is_deregistered_on_the_echo_token() {
-        let (wire, mut client) = scripted_client();
-        let (registered, _) = register(&wire, &mut client, &[2], 1, vec![], true);
-        assert_ne!(registered, [2], "the Echo resend draws a new token");
-        let notices = deregister(&wire, &mut client, &[2]);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_notice(&notices[0], 1, &registered);
-    }
-    #[test]
-    fn an_observation_re_registered_through_echo_on_a_continuation_is_deregistered_on_the_new_token() {
-        let (wire, mut client) = scripted_client();
-        client
-            .request(&[3], 1, false, &[(6, vec![])], vec![], RequestSize::Transmit)
-            .unwrap();
-        client.poll().unwrap();
-        let registration = wire.borrow().written.last().unwrap().clone();
-        // The registration is established by a Block2 first block.
-        wire.borrow_mut().inbox.push_back(message(
-            1,
-            69,
-            mid_of(&registration),
-            &[3],
-            &block2(7, Some(1), 0, true),
-            &[b'a'; 16],
-        ));
-        client.poll().unwrap();
-        let continuation = wire.borrow().written.last().unwrap().clone();
-        assert_eq!(continuation[0] >> 4 & 3, 1, "the continuation of a NON is a NON");
-        assert!(!decoded(&continuation).0.iter().any(|(number, _)| *number == 6));
-        let mut options = vec![0xd5, 239];
-        options.extend_from_slice(b"fresh");
-        wire.borrow_mut().inbox.push_back(message(
-            1,
-            129,
-            mid_of(&continuation),
-            &token_of(&continuation),
-            &options,
-            &[],
-        ));
-        client.poll().unwrap();
-        let resent = wire.borrow().written.last().unwrap().clone();
-        let resent_options = decoded(&resent).0;
-        assert!(
-            resent_options.contains(&(6, vec![])),
-            "the saved registration is resent: {resent_options:?}"
-        );
-        assert!(resent_options.iter().any(|(number, _)| *number == 252));
-        let registered = token_of(&resent);
-        assert_ne!(registered, [3]);
-        wire.borrow_mut()
-            .inbox
-            .push_back(message(1, 69, mid_of(&resent), &registered, &[0x61, 2], b"whole"));
-        client.poll().unwrap();
-        let notices = deregister(&wire, &mut client, &[3]);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_notice(&notices[0], 1, &registered);
-    }
-    #[test]
-    fn a_multi_block_fetch_observation_is_deregistered_by_one_bodyless_fetch_on_its_final_block_token() {
-        let (wire, mut client) = scripted_client();
-        let (registered, blocks) = register(&wire, &mut client, &[4], 5, vec![b'q'; 2500], false);
-        assert!(blocks >= 3, "the selector needs three blocks: {blocks}");
-        assert_ne!(registered, [4]);
-        let notices = deregister(&wire, &mut client, &[4]);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_notice(&notices[0], 5, &registered);
-        // A late 2.31 for the notice continues no upload.
-        let from = wire.borrow().written.len();
-        let mut continued = message(1, 95, mid_of(&notices[0]), &registered, &[0xd1, 14, 0x0e], &[]);
-        continued[0] = 0x50 | registered.len() as u8;
-        wire.borrow_mut().inbox.push_back(continued);
-        client.poll().unwrap();
-        assert!(requests_after(&wire.borrow(), from).is_empty());
-    }
-    #[test]
-    fn a_fetch_whose_final_block_was_resent_with_echo_gets_one_bodyless_notice() {
-        // Its token is not asserted: libcoap saves no token for an Echo resend
-        // of a Block1 block, a best-effort case Boundless accepts.
-        let (wire, mut client) = scripted_client();
-        let _ = register(&wire, &mut client, &[5], 5, vec![b'q'; 2500], true);
-        let notices = deregister(&wire, &mut client, &[5]);
-        assert_eq!(notices.len(), 1, "{notices:?}");
-        assert_eq!(notices[0][1], 5);
-        assert_bodyless(&notices[0]);
-    }
     #[test]
     fn a_reset_for_a_non_frees_no_nstart_slot() {
         let (wire, mut client) = scripted_client();
-        client
-            .request(&[0x0a], 1, false, &[], vec![], RequestSize::Transmit)
-            .unwrap();
-        client
-            .request(&[0x0b], 1, true, &[], vec![], RequestSize::Transmit)
-            .unwrap();
-        client
-            .request(&[0x0c], 1, true, &[], vec![], RequestSize::Transmit)
-            .unwrap();
+        send(&mut client, &[0x0a], 1, false, &[], &[], RequestSize::Transmit).unwrap();
+        send(&mut client, &[0x0b], 1, true, &[], &[], RequestSize::Transmit).unwrap();
+        send(&mut client, &[0x0c], 1, true, &[], &[], RequestSize::Transmit).unwrap();
         client.poll().unwrap();
         let sent = wire.borrow().written.clone();
         assert_eq!(
@@ -3814,6 +3006,7 @@ mod controlled_io_tests {
         );
         wire.borrow_mut().inbox.push_back(answer(&sent[1], &[], b"b"));
         client.poll().unwrap();
+        client.resume_output().unwrap();
         assert_eq!(
             token_of(wire.borrow().written.last().unwrap()),
             [0x0c],
@@ -3824,13 +3017,12 @@ mod controlled_io_tests {
     fn forgetting_an_in_flight_con_sends_the_request_delayed_behind_it() {
         let (wire, mut client) = scripted_client();
         for token in [0x0a, 0x0b] {
-            client
-                .request(&[token], 1, true, &[], vec![], RequestSize::Transmit)
-                .unwrap();
+            send(&mut client, &[token], 1, true, &[], &[], RequestSize::Transmit).unwrap();
         }
         client.poll().unwrap();
         assert_eq!(wire.borrow().written.len(), 1);
         client.forget(&[&[0x0a]]).unwrap();
+        client.resume_output().unwrap();
         assert_eq!(token_of(wire.borrow().written.last().unwrap()), [0x0b]);
         assert_eq!(wire.borrow().written.len(), 2);
     }
@@ -3838,13 +3030,12 @@ mod controlled_io_tests {
     fn forgetting_several_requests_at_once_sends_none_of_them() {
         let (wire, mut client) = scripted_client();
         for token in [0x0a, 0x0b, 0x0c] {
-            client
-                .request(&[token], 1, true, &[], vec![], RequestSize::Transmit)
-                .unwrap();
+            send(&mut client, &[token], 1, true, &[], &[], RequestSize::Transmit).unwrap();
         }
         client.poll().unwrap();
         assert_eq!(wire.borrow().written.len(), 1);
         client.forget(&[&[0x0a], &[0x0b]]).unwrap();
+        client.resume_output().unwrap();
         let written = wire
             .borrow()
             .written

@@ -5,12 +5,12 @@ The libcoap submodule pins the controlled-runtime fork of upstream v4.3.5b (`851
 Both repositories retain their upstream BSD licenses and history.
 
 `runtime-io` adds `controlled::Client`: one !Send context/session owner, supplied
-nonblocking I/O, native Block1/2/BERT and Observe, finite resource bounds, DTLS
+nonblocking I/O, application-owned transfers, finite resource bounds, DTLS
 PSK/PKI, OSCORE reservation/replay callbacks, cancellation and owned cleanup.
 All wire encoding, exchange state and cryptography remain in libcoap/OpenSSL.
 Callbacks catch Rust panics at the FFI boundary. A handshake NACK can have no PDU;
 this is represented by an empty token without dereferencing a null pointer.
-Private configuration, keys and upload buffers are zeroized.
+Private configuration and keys are zeroized.
 
 The feature builds fixed vendored libcoap with CMake and vendored OpenSSL, with
 TCP, DTLS, OSCORE and thread locking enabled. It does not search for a system
@@ -46,34 +46,13 @@ retaining bounded callback polling and the caller-owned network transport.
 UDP and TCP clients with only supplied callbacks. The product's oversized reliable
 frame fixture additionally checks real TCP startup and immediate parser rejection.
 
-## Streamed bodies that cannot complete (2026-10-03)
+## Supplied transfers (Boundless #3661)
 
-The native submodule reports a streamed Block2 body it cannot complete (ETag
-change, missing ETag, Content-Format change, block tracking overflow, failed
-continuation request) as `COAP_NACK_BODY_INCOMPLETE` with the request's own
-token, instead of restarting the request unasked or stopping silently.
-`controlled_io_tests::a_streamed_body_that_cannot_complete_fails_its_own_request_without_another`
-answers a POST blockwise by hand and checks the NACK, that only the first block
-is delivered and that no further request is written;
-`a_body_whose_blocks_outrun_tracking_fails_its_own_request_without_another`
-skips a block in every answer until the native received-range tracking
-overflows. Both fail without the native patch. A supplied write error stops the
-client, so a continuation request that cannot be sent has no case of its own.
-
-### Supplied message-layer continuations (Boundless #783)
-
-As in upstream libcoap, an ordinary client can now send the next Block2
-request before the response callback. A failure to send it follows the
-streamed error path above before delivering the current block. The ordinary
-client no longer holds a request for an application decision or releases
-such a request at session shutdown.
-
-Boundless uses `Client::message_layer`. Its transfer owner selects and
-cancels continuations. Only Accept asks for the next one. Abandon acknowledges
-a confirmable response without fetching more, and Reject resets a separate
-confirmable response. The supplied message-layer test in Boundless checks
-the response callback, follow-up request and ACK or RST for each decision.
-Stopping the client, transport errors and retransmission are unchanged.
+The controlled client uses the message layer exclusively. The caller owns
+Block1, Block2, Echo retries and observation notices. Native block splitting,
+reassembly and automatic cancellation are outside this interface. The driver
+tests in coap/tests/transfer_pipeline.rs and coap/tests/message_layer.rs cover
+continuations, admission and notice handoff.
 
 ## OSCORE context presence
 
@@ -317,16 +296,9 @@ from `Target::Application(app_token)`, `Internal(Probe)` or `Unmatched`.
 The response and received callbacks share one bounded field parser. Registration
 is removed before context destruction, like the other controlled handlers.
 
-The native submodule is `c859ba15ac9e42944e746f21c4d4c29aea151cbb`;
-its shared resolver restores the application token of later Block1/Block2 PDUs
-without treating the sent PDU as peer evidence. The supplied-I/O regressions
-`a_reset_names_the_request_it_answers_before_its_nack`,
-`a_reset_of_a_later_block2_block_names_the_application_token`,
-`a_reset_of_a_later_block1_block_names_the_application_token` and
-`an_unknown_reset_names_no_request` pass on macOS arm64, as does the complete
-Rust package suite with `--no-default-features --features runtime-io`, including
-doctests. Native CUnit coverage is recorded in its own PATCHES.md.
-
+The queued token identifies one wire attempt. The caller associates
+later blocks with their original request. See a_reset_names_the_request_it_answers_before_its_nack,
+an_unknown_reset_names_no_request and the driver transfer tests.
 
 ## Preserve native teardown output (F7)
 
@@ -432,96 +404,12 @@ Validation: macOS arm64, combined libcoap-rs/libcoap-sys strict lib/test Clippy
 passes, and the repaired helper runs the native client/server exchange
 (`tests::test_coap_client_server_basic`) successfully.
 
-## Request PDU transmit size (Boundless #770)
+## Withdrawal and delayed output
 
-`Client::request` created each request PDU with the configured receive maximum
-(`Limits::maximum_pdu`, 65,507 bytes for a UDP embedding). libcoap splits a body
-into Block1 only when it exceeds the PDU's `max_size` less token and options
-(`src/coap_block.c` `coap_add_data_large_internal`), so any smaller body went
-out as one datagram: MTU-sized receivers dropped it and, above macOS's
-9,216-byte datagram limit, the send failed. Upstream `coap_new_pdu` sizes a
-request with `coap_session_max_pdu_size(session)` (`src/coap_pdu.c`
-`coap_new_pdu_lkd`): the transmit MTU, on a reliable session the peer's CSM
-Max-Message-Size, less DTLS overhead. The request now does the same, and
-`Client::transmit_pdu_maximum` exposes that size.
-The receive maximum still bounds received PDUs and the advertised CSM size.
-
-`Client::request` takes a `RequestSize`. A request libcoap refuses as too large
-is `RequestError::TooLarge {maximum, observed}` and sends nothing; every other
-refusal stays `RequestError::Native`. The binding computes no room of its own:
-libcoap normalises a request before it measures it (it removes Q-Block1 without
-Q-Block support, encodes a Request-Tag from a random counter in as few bytes as
-it needs, reserves a response's Echo, OSCORE and an 8-byte token), and a copy
-of that measurement refused requests libcoap sends.
-
-- `RequestSize::Transmit` builds the PDU at the transmit size. Upstream refuses
-  a request that does not fit at three points, each with a bare 0 (native
-  PATCHES.md, "A request that does not fit, typed"): `coap_add_token` or
-  `coap_add_option` when the PDU cannot hold them, and
-  `coap_add_data_large_internal` when its room holds neither the whole body nor
-  one 16-byte block, before or after it adds Block1, Size1 and a Request-Tag.
-  For the first, the binding builds the same token and options without a size
-  bound and reads `coap_pdu_runtime_used_size`: larger than the transmit size is
-  `TooLarge`, anything else the native refusal. For the other two it calls
-  `coap_add_data_large_runtime_request`, whose flag says the refusal was for
-  size. `maximum` is the transmit size and `observed` is absent, since libcoap
-  knows its room only at the step that refused.
-- `RequestSize::Datagram {maximum}` measures the request libcoap encodes,
-  without a size bound and with its body added by `coap_add_data`, as the
-  four-byte header plus `coap_pdu_runtime_used_size`; one larger than `maximum`
-  is `TooLarge {maximum, observed}` with that size. Otherwise it builds the PDU
-  at exactly that size, so libcoap starts no Block1 toward a group and adds no
-  Request-Tag.
-
-`a_request_body_above_the_transmit_mtu_is_sent_as_block1_under_a_larger_receive_maximum`
-sends a 4,000-byte body under a 65,507-byte receive maximum, answers each block
-with 2.31 Continue and checks that every datagram fits the transmit MTU and the
-blocks reassemble to the body. It fails on the previous revision (one 4,013-byte
-datagram) and passes with this patch on macOS arm64.
-
-`a_request_is_refused_as_too_large_exactly_where_libcoap_refuses_it` lowers the
-options one byte at a time from one byte more than the message holds until the
-client sends, with and without OSCORE, for an empty, a 17-byte (whole) and a
-100-byte (Block1) body, each after one elective option, an empty
-Location-Query that shortens Block1's delta, or an empty Q-Block1 libcoap
-removes. Every refusal on the way is `TooLarge {maximum: the transmit size}`
-and writes nothing, the split body's crosses both of libcoap's room steps, and
-libcoap's own `coap_add_data_large_request` refuses one byte more than what was
-sent. Admission computed outside libcoap refused the Q-Block1 cases at the
-envelope libcoap sends.
-`a_session_whose_reservations_exceed_its_message_size_refuses_every_request`
-answers `TooLarge {maximum: 61}` without `observed` on a 64-byte-CSM TCP session with
-that OSCORE context and sends on the same session without OSCORE.
-`a_group_request_is_one_whole_datagram_and_never_block1` sends a 4,000-byte
-body as one datagram without Block1 at `Datagram {maximum}` equal to its size
-and refuses it one byte below with `observed` its size. With these, `cargo test
--p libcoap-rs --features runtime-io --locked -- --test-threads=1` passes and strict
-`cargo clippy -p libcoap-rs --features runtime-io --lib --tests -- -D warnings`
-passes on macOS arm64.
-
-## CoAP stage 1: batched forget and the deregistration notice (Boundless)
-
-The native pin moves to the fork's CoAP stage 1 patches (native `PATCHES.md`:
-two upstream ports, a batched forget, Reset accounting and one bodyless
-deregistration notice).
-
-- `Client::forget` takes every token to forget, `&[&[u8]]`, and calls
-  `coap_session_forget_runtime_tokens` once. The native call releases NSTART
-  after removing an in-flight CON, so a caller ending several requests passes
-  them together and none of them is sent by that release.
-- `Client::cancel_observe` sends its notice as a NON. The caller ends and
-  forgets the observation in the same step without waiting for an answer, so
-  a CON's retransmission would only be libcoap sending for an ended request.
-  libcoap's session close already cancels with NON.
-
-Regressions in `controlled_io_tests` drive the native client through supplied
-I/O and assert the wire: the two forget cases, the Reset case and the five
-notice cases named in the native `PATCHES.md`. Without the native patches
-five fail (both forget cases, the Reset case and the two FETCH notices); with
-them `cargo +1.97.0 test -p libcoap-rs --no-default-features --features
-runtime-io --locked -- --test-threads=1` passes (43 tests) and strict
-`cargo +1.97.0 clippy -p libcoap-rs --lib --tests --no-default-features
---features runtime-io --locked -- -D warnings` passes on macOS arm64.
+The caller supplies all wire tokens to forget before resume_output releases
+NSTART credit. See the two forgetting tests in controlled_io_tests.
+The native library measures each prepared PDU, including the final protected
+layout. The group datagram and reliable CSM tests check refusal before write.
 
 ## Response dispatch releases the detached CON
 
@@ -551,24 +439,11 @@ request-send refusal when native returns an invalid MID. Boundless uses
 the opt-in `native-test-adapter` feature only for its test dependency to
 inject one refusal in `initial_con_without_a_holder_sends_nothing`.
 
-## Protected reply ordering and block-mode Echo settlement
+## Protected reply ordering
 
-Upstream v4.3.5b supplies the low-24-bit Observe option even when the
-replay window admits an unseen older Partial IV. Keep that capture and
-carry the native authenticated ordering decision separately to the runtime.
-An admitted but unprepared Echo retry delivers 4.01. An owned retry send
-refusal uses the existing native-send failure at the original request.
-The same response callback gets the application's token for a final Echo
-reply to a Block1 alias even after both native block records expire.
-Boundless's independent protected admission, ordering and Echo regression
-exercises all three outcomes. The authenticated Block1 and option-format
-regression also checks complete retry payload and preserves an active body
-after a malformed inner head. The test adapter can refuse the native saved
-payload copy without refusing the original send.
-Boundless's `independent_oscore_echo_answers_when_the_retry_copy_cannot_fit`
-exhausts the Command memory budget while Rust prepares the Echo retry.
-It verifies delivery of the peer's 4.01 without a retry on the wire.
-This path does not exercise the native snapshot copy refusal.
+Keep the authenticated Partial IV ordering decision separate from the
+Observe option. The driver retains the original application request for
+Echo. See independent_oscore_inner_admission_order_and_echo_disposition.
 
 ## Bounded supplied close output (#795)
 
@@ -583,11 +458,11 @@ cover both transport cutoffs and successful local drain.
 
 ## Application-owned blocks over the controlled message layer
 
-The opt-in message-layer constructor preserves the supplied I/O and security
+The message-layer constructor preserves the supplied I/O and security
 boundary while the caller owns each Block1 and Block2 PDU. It can read the
 native ready state and peer limits without driving I/O, prepare one measured
 PDU and inspect the actual optional Request-Tag before committing it to
-native send. The block-mode constructor stays available. The opted-in
+native send. The
 response-selection callback sees the exact inbound message before native
 response accounting or protected association changes. Dispatch reuses that
 PDU's response projection after native admission.
@@ -641,8 +516,7 @@ exercises the initial send and successful Block2 fetch with a UDP peer.
 
 ## Preparation and exact responder sizing
 
-The block-mode client fixes the first upload tag before its second sizing
-pass. The controlled binding exposes that one insertion on the skeleton
+The binding exposes the first upload tag insertion on the skeleton
 with Size1. The CoAP owner then sizes the tagged first slice. The capacity
 snapshot keeps the native initial PDU allocation alongside the actual peer
 CSM limit. A responder fetch can carry the pinned multicast skeleton
