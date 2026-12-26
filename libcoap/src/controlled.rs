@@ -778,6 +778,12 @@ impl Client {
         }
     }
 
+    /// Set a fallback before the first poll. None delegates the entire
+    /// wait to the owner's opening deadline, including its cancellation.
+    pub fn set_csm_fallback(&mut self, milliseconds: Option<std::num::NonZeroU16>) {
+        unsafe { coap_context_set_runtime_csm_timeout_ms(self.context, milliseconds.map_or(0, |ms| ms.get())) }
+    }
+
     pub fn ready(&self) -> bool {
         !self.state.failed
             && unsafe { coap_session_get_state(self.session) == coap_session_state_t_COAP_SESSION_STATE_ESTABLISHED }
@@ -923,6 +929,7 @@ impl Drop for Client {
             coap_context_set_runtime_admit_response(self.context, None);
             coap_context_set_runtime_outer(self.context, None);
             if !self.session.is_null() {
+                coap_session_abandon_runtime_csm(self.session);
                 coap_session_release(self.session);
             }
             coap_free_context(self.context);
@@ -2060,7 +2067,7 @@ mod controlled_io_tests {
             Box::new(Scripted(wire.clone())),
         )
         .unwrap();
-        unsafe { coap_context_set_csm_timeout_ms(client.context, 10) };
+        client.set_csm_fallback(std::num::NonZeroU16::new(10));
         let cutoff = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             client.poll().unwrap();
@@ -2119,6 +2126,36 @@ mod controlled_io_tests {
         client.poll().unwrap();
         assert!(client.ready(), "the peer's CSM establishes the reliable session");
     }
+    #[test]
+    fn external_opening_deadline_replaces_the_native_timer_until_release() {
+        let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
+        let mut client = Client::message_layer(
+            "127.0.0.1:5683".parse().unwrap(),
+            true,
+            Security::None,
+            None,
+            Limits {
+                maximum_pdu: 1024,
+                maximum_body: 4096,
+                maximum_options: 128,
+                maximum_retransmit: 4,
+                ack_timeout_ms: 2000,
+            },
+            Box::new(Scripted(wire.clone())),
+        )
+        .unwrap();
+        client.set_csm_fallback(std::num::NonZeroU16::new(20_000));
+        assert_eq!(unsafe { coap_context_get_csm_timeout_ms(client.context) }, 20_000);
+        client.set_csm_fallback(None);
+        assert_eq!(unsafe { coap_context_get_csm_timeout_ms(client.context) }, 0);
+        client.poll().unwrap();
+        assert!(!client.ready());
+        drop(client);
+        let state = wire.borrow();
+        assert!(!state.events.iter().any(|e| matches!(e, Event::CsmTimeout { .. })));
+        assert_eq!(state.written.iter().filter(|p| p.get(1) == Some(&0xe5)).count(), 1);
+    }
+
     #[test]
     fn external_wait_preserves_a_silent_peers_retransmission() {
         let (wire, mut client) = scripted_client();

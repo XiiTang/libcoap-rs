@@ -626,7 +626,12 @@ check the wire. Drop the backport when the bundled release provides the fix.
 Read the configured context allowance only on the native expiry event.
 The caller needs the cause before generic disconnect. The silent peer
 uses 10 ms to distinguish this value from the inherited one second.
-The successful CSM and cancellation paths keep their existing deadlines.
+The constructor still inherits the native default. Before polling, the owner
+can now use set_csm_fallback to delegate to an external opening deadline
+or select a finite fallback without the ordinary setter's 10-second clamp.
+On drop abandon a pending externally timed CSM before releasing the session.
+See external_opening_deadline_replaces_the_native_timer_until_release.
+Retire with native support for externally bounded CSM setup.
 
 ## Ignored elective options (Boundless #3296)
 
