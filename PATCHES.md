@@ -634,3 +634,4 @@ Read the PDU's retained wire occurrences before the native callback returns.
 Count both lists against the receive limit. Preserve the original opaque values
 for received signaling and response selection. See elective_omissions_keep_wire_positions_and_payload
 and received_signaling_keeps_fields_and_peer_before_native_disconnect.
+The empty_response_echo_never_claims_the_singleton test checks the native lower bound before repetition.

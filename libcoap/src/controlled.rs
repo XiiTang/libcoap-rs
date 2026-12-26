@@ -2145,6 +2145,30 @@ mod controlled_io_tests {
         packet[4..4 + usize::from(packet[0] & 15)].to_vec()
     }
     #[test]
+    fn empty_response_echo_never_claims_the_singleton() {
+        for (fields, occurrence, valid) in [
+            (&[0xd0, 239][..], 1, false),
+            (&[0xd0, 239, 1, 7], 1, true),
+            (&[0xd1, 239, 7, 0], 2, true),
+        ] {
+            let (wire, mut client) = scripted_client();
+            send(&mut client, &[1], 1, true, &[], &[], RequestSize::Transmit).unwrap();
+            let reply = answer(&wire.borrow().written[0], fields, b"ok");
+            wire.borrow_mut().inbox.push_back(reply);
+            client.poll().unwrap();
+            let state = wire.borrow();
+            let (options, ignored) = state.events.iter().find_map(|e| match e {
+                Event::Response { options, ignored_options, .. } => Some((options, ignored_options)),
+                _ => None,
+            }).unwrap();
+            assert_eq!(options, &valid.then(|| (252, vec![7])).into_iter().collect::<Vec<_>>());
+            assert_eq!(ignored, &[
+                IgnoredOption { number: 252, occurrence, repeated: false, value: vec![] },
+            ]);
+        }
+    }
+
+    #[test]
     fn elective_omissions_keep_wire_positions_and_payload() {
         let (wire, mut client) = scripted_client();
         send(&mut client, &[1], 1, true, &[(4, vec![1]), (4, vec![2])], &[], RequestSize::Transmit).unwrap();
