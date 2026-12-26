@@ -620,3 +620,10 @@ a nonempty Ping with the empty-token Pong. No Rust callback or retry policy
 changes. The native t_session_pong_token case checks dispatch and the
 Boundless tcp_pong_echoes_ping_token and tls_pong_echoes_ping_token cases
 check the wire. Drop the backport when the bundled release provides the fix.
+
+## Peer CSM timeout (Boundless #3274)
+
+Read the configured context allowance only on the native expiry event.
+The caller needs the cause before generic disconnect. The silent peer
+uses 10 ms to distinguish this value from the inherited one second.
+The successful CSM and cancellation paths keep their existing deadlines.

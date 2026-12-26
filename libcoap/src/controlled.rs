@@ -206,6 +206,9 @@ pub enum Event {
         reason: u32,
         mid: i32,
     },
+    CsmTimeout {
+        timeout_ms: u32,
+    },
     Session {
         code: u32,
     },
@@ -1530,7 +1533,14 @@ unsafe extern "C" fn nack(
 )]
 unsafe extern "C" fn event(session: *mut coap_session_t, code: coap_event_t) -> i32 {
     guarded(data(session), 0, |s| {
-        if !s.callbacks.event(Event::Session { code: code as u32 }) {
+        let event = if code == coap_event_t_COAP_EVENT_RUNTIME_CSM_TIMEOUT {
+            Event::CsmTimeout {
+                timeout_ms: unsafe { coap_context_get_csm_timeout_ms(coap_session_get_context(session)) },
+            }
+        } else {
+            Event::Session { code: code as u32 }
+        };
+        if !s.callbacks.event(event) {
             s.failed = true;
         }
         0
@@ -2024,7 +2034,11 @@ mod controlled_io_tests {
             assert!(std::time::Instant::now() < cutoff);
             std::thread::yield_now();
         }
-        assert!(wire.borrow().written.iter().any(|p| p.get(1) == Some(&0xe5)));
+        let state = wire.borrow();
+        let expiry = state.events.iter().position(|e| matches!(e, Event::CsmTimeout { timeout_ms: 10 })).unwrap();
+        assert!(state.events[expiry + 1..].iter().any(|e| matches!(e, Event::Session { code }
+            if coap_event_t::try_from(*code) == Ok(coap_event_t_COAP_EVENT_SESSION_FAILED))));
+        assert!(state.written.iter().any(|p| p.get(1) == Some(&0xe5)));
     }
 
     #[test]
