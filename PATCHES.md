@@ -135,7 +135,7 @@ passes `PSK_MAX_IDENTITY_LEN` identity buffer bytes and `PSK_MAX_PSK_LEN` key
 bytes (3.5.5:3030-3051; 3.6.3:3072-3093). Accordingly the controlled binding
 exports `PSK_IDENTITY_MAXIMUM_BYTES` and `PSK_KEY_MAXIMUM_BYTES`, derived by
 bindgen from the exact OpenSSL headers used for the native build: currently
-255 identity payload bytes and 512 key bytes. `Client::new` checks both before
+255 identity payload bytes and 512 key bytes. `controlled::Client::message_layer` checks both before
 creating its native PSK session and names the exceeded native capacity rather
 than letting the callback truncate. No native submodule patch is needed.
 `Limits::maximum_options` now governs received options only; it has no fixed
@@ -180,7 +180,7 @@ capacity. The bundled libcoap parser consumes a length-delimited configuration
 an unknown ID (`src/coap_oscore.c:2343-2361`). This native implementation is the
 precedent; no new API or native patch is needed.
 
-`controlled::Client::new` delegates configuration parsing and each replay
+`controlled::Client::message_layer` delegates configuration parsing and each replay
 restore to those APIs. Its OSCORE 40-bit sender-sequence admission check stays,
 as do native configuration errors and unknown-recipient restore failures.
 
@@ -192,7 +192,7 @@ first proves native parsing of a configuration above 4,096 bytes using a
 last 40-bit sender sequence and refusal at 2^40.
 `oscore_restores_all_configured_native_recipients` restores 17 configured native
 recipients; removing the last recipient still produces the native
-`OSCORE replay restore failed` refusal. The `Client::new` admission path is the
+`OSCORE replay restore failed` refusal. The `controlled::Client::message_layer` admission path is the
 single configuration/restore check point; it owns the native context/session and
 exposes no alternate controlled-client constructor.
 
@@ -202,7 +202,7 @@ Remove `55f1dae`'s unexplained five-second CSM override from
 `libcoap/src/controlled.rs:200` at `330e431`. The native implementation creates
 contexts with its own CSM timer (`src/coap_net.c:707-709`), computes the pending
 CSM wait in its event-loop preparation (`src/coap_io.c:1496-1511`) and processes
-peer CSM in `src/coap_net.c:3780-3855`. `controlled::Client::new` now leaves that
+peer CSM in `src/coap_net.c:3780-3855`. `controlled::Client::message_layer` now leaves that
 timer intact. In controlled message mode its expiry sends Abort and fails
 establishment. The caller can still stop setup earlier.
 
