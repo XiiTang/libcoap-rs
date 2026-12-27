@@ -641,3 +641,15 @@ Count both lists against the receive limit. Preserve the original opaque values
 for received signaling and response selection. See elective_omissions_keep_wire_positions_and_payload
 and received_signaling_keeps_fields_and_peer_before_native_disconnect.
 The empty_response_echo_never_claims_the_singleton test checks the native lower bound before repetition.
+
+## Initial DTLS refusal handoff (Boundless #1037)
+
+The upstream 0.2.2 API has no supplied transport owner. Keep the
+controlled verifier's boolean default, with an explicit opt-in refusal
+that never authorizes a certificate. Borrow the native alert during the
+original callback only. A failed attempt neither invokes the ordinary
+writer nor requests retry, shutdown work or a new timeout. Panic fencing
+and the original controlled client's release still apply. The binding test
+checks all three ABI values and the default writer refusal. Boundless
+CoAP uses certificate_verdict and refusal_alert with independent DTLS
+peers over direct and relayed UDP. Remove along with this transport hook.

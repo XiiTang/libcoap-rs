@@ -68,6 +68,16 @@ pub enum ApplicationWrite {
     Written(io::Result<usize>),
     Withdrawn,
 }
+/// Only Accept authorizes the certificate. RefuseWithAlert requests a
+/// synchronous opportunity to send the native initial DTLS alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum CertificateVerdict {
+    Accept = 1,
+    Refuse = 0,
+    RefuseWithAlert = -1,
+}
+
 pub trait Callbacks {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<(usize, Option<SocketAddr>)>;
     fn write(&mut self, bytes: &[u8], peer: Option<SocketAddr>) -> io::Result<usize>;
@@ -114,6 +124,17 @@ pub trait Callbacks {
         }
     }
     fn verify(&mut self, _chain: &[&[u8]]) -> bool {
+        false
+    }
+    fn certificate_verdict(&mut self, chain: &[&[u8]]) -> CertificateVerdict {
+        if self.verify(chain) {
+            CertificateVerdict::Accept
+        } else {
+            CertificateVerdict::Refuse
+        }
+    }
+    /// Complete datagram for the current rejection. Never queue or retry.
+    fn refusal_alert(&mut self, _wire: &[u8]) -> bool {
         false
     }
     fn reserve_sender(&mut self, _next: u64) -> bool {
@@ -641,6 +662,7 @@ impl Client {
             coap_register_nack_handler(context, Some(nack));
             coap_register_event_handler(context, Some(event));
             coap_context_set_runtime_verify(context, Some(verify));
+            coap_context_set_runtime_alert(context, Some(refusal_alert));
             coap_context_set_runtime_received(context, Some(received));
             let mut conf = ptr::null_mut();
             if let Some(oscore) = &oscore {
@@ -1624,6 +1646,12 @@ unsafe extern "C" fn replay(
         i32::from(ok)
     })
 }
+unsafe extern "C" fn refusal_alert(data: *mut c_void, wire: *const u8, length: usize) -> i32 {
+    guarded(data, 0, |s| {
+        // The native BIO lends the complete record only through this call.
+        i32::from(s.callbacks.refusal_alert(unsafe { std::slice::from_raw_parts(wire, length) }))
+    })
+}
 unsafe extern "C" fn verify(data: *mut c_void, certs: *const *const u8, lengths: *const usize, count: usize) -> i32 {
     guarded(data, 0, |s| {
         if count == 0 || count > 16 {
@@ -1639,7 +1667,7 @@ unsafe extern "C" fn verify(data: *mut c_void, certs: *const *const u8, lengths:
             .zip(lengths)
             .map(|(p, n)| unsafe { std::slice::from_raw_parts(*p, *n) })
             .collect::<Vec<_>>();
-        i32::from(s.callbacks.verify(&chain))
+        s.callbacks.certificate_verdict(&chain) as i32
     })
 }
 
@@ -1687,6 +1715,16 @@ mod controlled_io_tests {
             true
         }
     }
+    #[test]
+    fn refusal_needs_an_explicit_verdict_and_never_uses_the_normal_writer() {
+        let mut callbacks = Idle;
+        assert_eq!(callbacks.certificate_verdict(&[]), CertificateVerdict::Refuse);
+        assert!(!callbacks.refusal_alert(&[0; 15]));
+        assert_eq!(CertificateVerdict::Refuse as i32, 0);
+        assert_eq!(CertificateVerdict::RefuseWithAlert as i32, -1);
+        assert_eq!(CertificateVerdict::Accept as i32, 1);
+    }
+
     fn oscore_configuration(recipients: u8, salt_bytes: usize) -> Vec<u8> {
         let mut configuration = format!(
             "master_secret,hex,\"0102030405060708090a0b0c0d0e0f10\"\nsender_id,hex,\"00\"\nmaster_salt,hex,\"{}\"\n",
