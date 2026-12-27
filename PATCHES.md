@@ -626,12 +626,13 @@ check the wire. Drop the backport when the bundled release provides the fix.
 Read the configured context allowance only on the native expiry event.
 The caller needs the cause before generic disconnect. The silent peer
 uses 10 ms to distinguish this value from the inherited one second.
-The constructor still inherits the native default. Before polling, the owner
-can now use set_csm_fallback to delegate to an external opening deadline
-or select a finite fallback without the ordinary setter's 10-second clamp.
-On drop abandon a pending externally timed CSM before releasing the session.
-See external_opening_deadline_replaces_the_native_timer_until_release.
-Retire with native support for externally bounded CSM setup.
+The constructor inherits the native default. Boundless calls set_csm_timeout
+before polling to select 20000 ms beyond the ordinary setter's 10-second
+clamp. Drop attempts Abort only while the peer CSM is still missing.
+The upstream binding has no supplied client with this readiness gate.
+retiring_before_the_csm_limit_attempts_one_abort checks caller retirement.
+The silent peer and ready peer tests check release after expiry and success.
+Retire with native support for this wait and Abort on early retirement.
 
 ## Ignored elective options (Boundless #3296)
 

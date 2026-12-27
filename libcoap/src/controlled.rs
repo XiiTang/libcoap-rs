@@ -778,10 +778,9 @@ impl Client {
         }
     }
 
-    /// Set a fallback before the first poll. None delegates the entire
-    /// wait to the owner's opening deadline, including its cancellation.
-    pub fn set_csm_fallback(&mut self, milliseconds: Option<std::num::NonZeroU16>) {
-        unsafe { coap_context_set_runtime_csm_timeout_ms(self.context, milliseconds.map_or(0, |ms| ms.get())) }
+    /// Set the reliable peer's CSM wait before the first poll.
+    pub fn set_csm_timeout(&mut self, milliseconds: std::num::NonZeroU16) {
+        unsafe { coap_context_set_runtime_csm_timeout_ms(self.context, milliseconds.get()) }
     }
 
     pub fn ready(&self) -> bool {
@@ -2067,7 +2066,7 @@ mod controlled_io_tests {
             Box::new(Scripted(wire.clone())),
         )
         .unwrap();
-        client.set_csm_fallback(std::num::NonZeroU16::new(10));
+        client.set_csm_timeout(std::num::NonZeroU16::new(10).unwrap());
         let cutoff = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             client.poll().unwrap();
@@ -2079,11 +2078,12 @@ mod controlled_io_tests {
             assert!(std::time::Instant::now() < cutoff);
             std::thread::yield_now();
         }
+        drop(client);
         let state = wire.borrow();
         let expiry = state.events.iter().position(|e| matches!(e, Event::CsmTimeout { timeout_ms: 10 })).unwrap();
         assert!(state.events[expiry + 1..].iter().any(|e| matches!(e, Event::Session { code }
             if coap_event_t::try_from(*code) == Ok(coap_event_t_COAP_EVENT_SESSION_FAILED))));
-        assert!(state.written.iter().any(|p| p.get(1) == Some(&0xe5)));
+        assert_eq!(state.written.iter().filter(|p| p.get(1) == Some(&0xe5)).count(), 1);
     }
 
     #[test]
@@ -2125,9 +2125,11 @@ mod controlled_io_tests {
         wire.borrow_mut().inbox.push_back(vec![0x00, 0xe1]);
         client.poll().unwrap();
         assert!(client.ready(), "the peer's CSM establishes the reliable session");
+        drop(client);
+        assert!(!wire.borrow().written.iter().any(|p| p.get(1) == Some(&0xe5)));
     }
     #[test]
-    fn external_opening_deadline_replaces_the_native_timer_until_release() {
+    fn retiring_before_the_csm_limit_attempts_one_abort() {
         let wire = Rc::new(std::cell::RefCell::new(Wire::default()));
         let mut client = Client::message_layer(
             "127.0.0.1:5683".parse().unwrap(),
@@ -2144,10 +2146,8 @@ mod controlled_io_tests {
             Box::new(Scripted(wire.clone())),
         )
         .unwrap();
-        client.set_csm_fallback(std::num::NonZeroU16::new(20_000));
+        client.set_csm_timeout(std::num::NonZeroU16::new(20_000).unwrap());
         assert_eq!(unsafe { coap_context_get_csm_timeout_ms(client.context) }, 20_000);
-        client.set_csm_fallback(None);
-        assert_eq!(unsafe { coap_context_get_csm_timeout_ms(client.context) }, 0);
         client.poll().unwrap();
         assert!(!client.ready());
         drop(client);
